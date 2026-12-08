@@ -56,6 +56,11 @@ function AppRoutes() {
     pathname.startsWith('/admin') ||
     pathname.startsWith('/onboarding');
 
+  const hideFooter =
+    isWorkspaceRoute ||
+    pathname === '/login' ||
+    pathname === '/register';
+
   return (
     <div className="flex min-h-screen flex-col bg-[var(--pd-bg)] text-[var(--pd-ink)]">
       {!isWorkspaceRoute ? <Navbar /> : null}
@@ -121,7 +126,7 @@ function AppRoutes() {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
-      {!isWorkspaceRoute ? <Footer /> : null}
+      {!hideFooter ? <Footer /> : null}
     </div>
   );
 }
