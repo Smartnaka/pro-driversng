@@ -60,10 +60,22 @@ import {
   parseAndValidateDocumentDataUrl,
   sanitizeDriverDocumentRecord,
 } from './src/server/identity-docs.ts';
+import {
+  AUTH_ERROR_CODES,
+  AuthAppError,
+  isValidEmailFormat,
+  normalizeEmailInput,
+  sendAuthError,
+  validatePasswordStrength,
+  type AuthErrorCode,
+  type AuthFieldErrors,
+} from './src/server/auth-errors.ts';
+import { LoginAttemptService } from './src/server/login.ts';
 import { EnvMailTransport } from './src/server/mailer.ts';
 import {
   PasswordResetService,
   RateLimitError,
+  ResetRateLimiter,
   ResetValidationError,
 } from './src/server/password-reset.ts';
 import { PaymentLifecycleService } from './src/server/payment-lifecycle.ts';
@@ -85,6 +97,8 @@ import { ensureSeeded } from './src/server/seed.ts';
 dotenv.config();
 
 const paymentLifecycle = new PaymentLifecycleService(new DrizzlePaymentRepository());
+const loginAttemptService = new LoginAttemptService();
+const registerRateLimiter = new ResetRateLimiter();
 
 const passwordResetService = new PasswordResetService({
   repo: {
@@ -185,7 +199,11 @@ app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction)
     'status' in err &&
     (err as { status?: number }).status === 400
   ) {
-    return res.status(400).json({ error: 'Malformed JSON request body.' });
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.VALIDATION_ERROR,
+      message: 'Malformed JSON request body.',
+      statusCode: 400,
+    });
   }
   return next(err);
 });
@@ -222,9 +240,18 @@ app.get('/api/config', async (_req, res) => {
 
 app.post('/api/auth/register', async (req, res) => {
   try {
+    const clientIp = getClientIp(req);
+    registerRateLimiter.checkAndRecord({
+      key: `register:ip:${clientIp}`,
+      windowMs: 15 * 60 * 1000,
+      maxHits: 12,
+      message: 'Too many attempts. Please try again later.',
+    });
+
     const {
       email,
       password,
+      confirmPassword,
       fullName,
       phone,
       role = 'CUSTOMER',
@@ -233,21 +260,57 @@ app.post('/api/auth/register', async (req, res) => {
       yearsExperience = 5,
     } = req.body ?? {};
 
-    if (!email || typeof email !== 'string' || !email.includes('@')) {
-      return res.status(400).json({ error: 'Valid email address is required.' });
+    const normalizedEmail = normalizeEmailInput(email);
+    const trimmedName = typeof fullName === 'string' ? fullName.trim() : '';
+    const trimmedPhone = typeof phone === 'string' ? phone.trim() : '';
+    const rawPassword = typeof password === 'string' ? password : '';
+    const fieldErrors: AuthFieldErrors = {};
+
+    if (trimmedName.length < 2) {
+      fieldErrors.fullName = 'Enter your full name (at least 2 characters).';
     }
-    if (!password || typeof password !== 'string' || password.length < 8) {
-      return res
-        .status(400)
-        .json({ error: 'Password must be at least 8 characters.' });
+    if (!isValidEmailFormat(normalizedEmail)) {
+      fieldErrors.email = 'Enter a valid email address.';
     }
-    if (!fullName || typeof fullName !== 'string' || fullName.trim().length < 2) {
-      return res.status(400).json({ error: 'Full name is required.' });
+    if (trimmedPhone && trimmedPhone.replace(/\D/g, '').length < 7) {
+      fieldErrors.phone = 'Enter a valid contact phone number.';
+    }
+    const pwStrength = validatePasswordStrength(rawPassword);
+    if (!pwStrength.valid) {
+      fieldErrors.password = pwStrength.message || 'Password requirements not met.';
+    }
+    if (typeof confirmPassword === 'string' && rawPassword !== confirmPassword) {
+      fieldErrors.confirmPassword = 'Passwords do not match.';
+    }
+
+    if (Object.keys(fieldErrors).length > 0) {
+      let code: AuthErrorCode = AUTH_ERROR_CODES.VALIDATION_ERROR;
+      let message = 'Please review the highlighted fields and try again.';
+      const keys = Object.keys(fieldErrors);
+      if (keys.length === 1) {
+        if (fieldErrors.email) {
+          code = AUTH_ERROR_CODES.INVALID_EMAIL;
+          message = fieldErrors.email;
+        } else if (fieldErrors.password) {
+          code = AUTH_ERROR_CODES.WEAK_PASSWORD;
+          message = fieldErrors.password;
+        } else if (fieldErrors.confirmPassword) {
+          code = AUTH_ERROR_CODES.PASSWORD_MISMATCH;
+          message = fieldErrors.confirmPassword;
+        } else {
+          message = fieldErrors[keys[0]];
+        }
+      }
+      return sendAuthError(res, {
+        code,
+        message,
+        statusCode: 400,
+        fieldErrors,
+      });
     }
 
     const allowedRoles = ['CUSTOMER', 'DRIVER', 'VEHICLE_OWNER'];
     const targetRole = allowedRoles.includes(role) ? role : 'CUSTOMER';
-    const normalizedEmail = email.trim().toLowerCase();
 
     const existing = await db
       .select({ id: users.id })
@@ -256,9 +319,14 @@ app.post('/api/auth/register', async (req, res) => {
       .limit(1);
 
     if (existing.length > 0) {
-      return res
-        .status(409)
-        .json({ error: 'An account with this email already exists.' });
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.EMAIL_ALREADY_EXISTS,
+        message: 'An account with this email address already exists.',
+        statusCode: 409,
+        fieldErrors: {
+          email: 'An account with this email already exists. Try signing in instead.',
+        },
+      });
     }
 
     const createdUser = await db.transaction(async (tx) => {
@@ -268,9 +336,9 @@ app.post('/api/auth/register', async (req, res) => {
         .values({
           uid,
           email: normalizedEmail,
-          fullName: fullName.trim(),
-          phone: typeof phone === 'string' ? phone.trim() : null,
-          passwordHash: hashPassword(password),
+          fullName: trimmedName,
+          phone: trimmedPhone || null,
+          passwordHash: hashPassword(rawPassword),
           role: targetRole,
         })
         .returning();
@@ -303,7 +371,7 @@ app.post('/api/auth/register', async (req, res) => {
               ? companyName.trim()
               : `${user.fullName} Fleet`,
           location: String(location || 'Lagos'),
-          contactPhone: typeof phone === 'string' && phone.trim() ? phone.trim() : '+234 800 000 0000',
+          contactPhone: trimmedPhone || '+234 800 000 0000',
           verificationStatus: 'PENDING',
         });
       }
@@ -338,48 +406,112 @@ app.post('/api/auth/register', async (req, res) => {
       token,
       user: toAuthUser(createdUser),
     });
-  } catch (err) {
+  } catch (err: unknown) {
+    if (err instanceof RateLimitError) {
+      return sendAuthError(res, {
+        code: err.code,
+        message: err.message,
+        statusCode: err.statusCode,
+        retryAfterSeconds: err.retryAfterSeconds,
+      });
+    }
+    const pgCode =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    if (pgCode === '23505') {
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.EMAIL_ALREADY_EXISTS,
+        message: 'An account with this email address already exists.',
+        statusCode: 409,
+        fieldErrors: {
+          email: 'An account with this email already exists. Try signing in instead.',
+        },
+      });
+    }
     console.error('Register error:', err);
-    res.status(500).json({ error: 'Unable to complete registration.' });
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.SERVER_ERROR,
+      message: 'Unable to complete registration right now. Please try again.',
+      statusCode: 500,
+    });
   }
 });
 
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, password } = req.body ?? {};
-    if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
-      return res.status(400).json({ error: 'Email and password are required.' });
-    }
+    const authenticated = await loginAttemptService.authenticate({
+      email,
+      password,
+      clientIp: getClientIp(req),
+      verifyPasswordFn: verifyPassword,
+      findUserByEmail: async (normalizedEmail) => {
+        const [row] = await db
+          .select({
+            id: users.id,
+            uid: users.uid,
+            email: users.email,
+            role: users.role,
+            passwordHash: users.passwordHash,
+            isActive: users.isActive,
+          })
+          .from(users)
+          .where(eq(users.email, normalizedEmail))
+          .limit(1);
+        return row ?? null;
+      },
+    });
 
-    const normalizedEmail = email.trim().toLowerCase();
-    const [user] = await db
+    const [fullUser] = await db
       .select()
       .from(users)
-      .where(eq(users.email, normalizedEmail))
+      .where(eq(users.id, authenticated.id))
       .limit(1);
 
-    if (!user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
-      return res.status(401).json({ error: 'Invalid email or password.' });
-    }
-
-    if (!user.isActive) {
-      return res.status(403).json({ error: 'Account has been deactivated.' });
+    if (!fullUser) {
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.INVALID_CREDENTIALS,
+        message: 'The email or password you entered is incorrect.',
+        statusCode: 401,
+      });
     }
 
     const token = signSessionToken({
-      id: user.id,
-      uid: user.uid,
-      email: user.email,
-      role: user.role,
+      id: fullUser.id,
+      uid: fullUser.uid,
+      email: fullUser.email,
+      role: fullUser.role,
     });
 
     res.json({
       token,
-      user: toAuthUser(user),
+      user: toAuthUser(fullUser),
     });
-  } catch (err) {
+  } catch (err: unknown) {
+    if (err instanceof RateLimitError) {
+      return sendAuthError(res, {
+        code: err.code,
+        message: err.message,
+        statusCode: err.statusCode,
+        retryAfterSeconds: err.retryAfterSeconds,
+      });
+    }
+    if (err instanceof AuthAppError) {
+      return sendAuthError(res, {
+        code: err.code,
+        message: err.message,
+        statusCode: err.statusCode,
+        fieldErrors: err.fieldErrors,
+        retryAfterSeconds: err.retryAfterSeconds,
+      });
+    }
     console.error('Login error:', err);
-    res.status(500).json({ error: 'Unable to sign in.' });
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.SERVER_ERROR,
+      message: 'Unable to sign in right now. Please try again.',
+      statusCode: 500,
+    });
   }
 });
 
@@ -449,7 +581,11 @@ app.post('/api/auth/firebase-sync', requireAuth, async (req: AuthRequest, res) =
     res.json({ user: authUser });
   } catch (err) {
     console.error('Firebase sync error:', err);
-    res.status(500).json({ error: 'Unable to synchronize user session.' });
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.SERVER_ERROR,
+      message: 'Unable to synchronize your account session. Please try again.',
+      statusCode: 500,
+    });
   }
 });
 
@@ -457,8 +593,10 @@ app.post('/api/auth/admin-bootstrap', requireAuth, async (req: AuthRequest, res)
   try {
     const providedToken = req.body?.bootstrapToken ?? req.headers['x-admin-bootstrap-token'];
     if (!verifyAdminBootstrapToken(providedToken)) {
-      return res.status(403).json({
-        error: 'Valid administrator bootstrap token is required.',
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.FORBIDDEN,
+        message: 'Valid administrator bootstrap token is required.',
+        statusCode: 403,
       });
     }
 
@@ -479,7 +617,11 @@ app.post('/api/auth/admin-bootstrap', requireAuth, async (req: AuthRequest, res)
     res.json({ token, user: authUser });
   } catch (err) {
     console.error('Admin bootstrap error:', err);
-    res.status(500).json({ error: 'Unable to complete admin provisioning.' });
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.SERVER_ERROR,
+      message: 'Unable to complete admin provisioning.',
+      statusCode: 500,
+    });
   }
 });
 
@@ -493,37 +635,64 @@ app.post('/api/auth/password-reset/request', async (req, res) => {
     res.json(result);
   } catch (err) {
     if (err instanceof RateLimitError) {
-      res.setHeader('Retry-After', String(err.retryAfterSeconds));
-      return res.status(429).json({ error: err.message });
+      return sendAuthError(res, {
+        code: err.code,
+        message: err.message,
+        statusCode: err.statusCode,
+        retryAfterSeconds: err.retryAfterSeconds,
+      });
     }
     if (err instanceof ResetValidationError) {
-      return res.status(err.statusCode).json({ error: err.message });
+      return sendAuthError(res, {
+        code: err.code,
+        message: err.message,
+        statusCode: err.statusCode,
+        fieldErrors: err.fieldErrors,
+      });
     }
     console.error('Password reset request error:', err);
-    res.status(500).json({ error: 'Unable to process reset request.' });
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.SERVER_ERROR,
+      message: 'Unable to process reset request right now. Please try again.',
+      statusCode: 500,
+    });
   }
 });
 
 app.post('/api/auth/password-reset/confirm', async (req, res) => {
   try {
-    const { email, code, newPassword } = req.body ?? {};
+    const { email, code, newPassword, confirmPassword } = req.body ?? {};
     const result = await passwordResetService.confirmReset({
       email: typeof email === 'string' ? email : '',
       code: typeof code === 'string' ? code : '',
       newPassword: typeof newPassword === 'string' ? newPassword : '',
+      confirmPassword: typeof confirmPassword === 'string' ? confirmPassword : undefined,
       clientIp: getClientIp(req),
     });
     res.json(result);
   } catch (err) {
     if (err instanceof RateLimitError) {
-      res.setHeader('Retry-After', String(err.retryAfterSeconds));
-      return res.status(429).json({ error: err.message });
+      return sendAuthError(res, {
+        code: err.code,
+        message: err.message,
+        statusCode: err.statusCode,
+        retryAfterSeconds: err.retryAfterSeconds,
+      });
     }
     if (err instanceof ResetValidationError) {
-      return res.status(err.statusCode).json({ error: err.message });
+      return sendAuthError(res, {
+        code: err.code,
+        message: err.message,
+        statusCode: err.statusCode,
+        fieldErrors: err.fieldErrors,
+      });
     }
     console.error('Password reset confirm error:', err);
-    res.status(500).json({ error: 'Unable to reset password.' });
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.SERVER_ERROR,
+      message: 'Unable to reset password right now. Please try again.',
+      statusCode: 500,
+    });
   }
 });
 
@@ -567,7 +736,11 @@ app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
     });
   } catch (err) {
     console.error('Get me error:', err);
-    res.status(500).json({ error: 'Unable to load profile.' });
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.SERVER_ERROR,
+      message: 'Unable to load your profile right now.',
+      statusCode: 500,
+    });
   }
 });
 
@@ -585,11 +758,21 @@ app.patch('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
 
     const authUser = req.authUser!;
     let nextEmail = authUser.email;
+    const fieldErrors: AuthFieldErrors = {};
+
+    if (typeof fullName === 'string' && fullName.trim().length > 0 && fullName.trim().length < 2) {
+      fieldErrors.fullName = 'Full name must be at least 2 characters.';
+    }
 
     if (typeof email === 'string' && email.trim().toLowerCase() !== authUser.email) {
-      const candidate = email.trim().toLowerCase();
-      if (!candidate.includes('@') || candidate.length < 5) {
-        return res.status(400).json({ error: 'Please enter a valid email address.' });
+      const candidate = normalizeEmailInput(email);
+      if (!isValidEmailFormat(candidate)) {
+        return sendAuthError(res, {
+          code: AUTH_ERROR_CODES.INVALID_EMAIL,
+          message: 'Enter a valid email address.',
+          statusCode: 400,
+          fieldErrors: { email: 'Enter a valid email address.' },
+        });
       }
       const existing = await db
         .select({ id: users.id })
@@ -597,7 +780,12 @@ app.patch('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
         .where(eq(users.email, candidate))
         .limit(1);
       if (existing.length > 0 && existing[0].id !== authUser.id) {
-        return res.status(409).json({ error: 'That email address is already in use.' });
+        return sendAuthError(res, {
+          code: AUTH_ERROR_CODES.EMAIL_ALREADY_EXISTS,
+          message: 'That email address is already in use.',
+          statusCode: 409,
+          fieldErrors: { email: 'That email address is already in use.' },
+        });
       }
       nextEmail = candidate;
     }
@@ -607,11 +795,21 @@ app.patch('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
       nextAvatar = null;
     } else if (avatarUrl !== undefined) {
       if (!isSafeImageInput(avatarUrl)) {
-        return res.status(400).json({
-          error: 'Avatar must be a valid HTTPS URL, preset asset, or PNG/JPEG/WEBP image under 650KB.',
-        });
+        fieldErrors.avatarUrl =
+          'Avatar must be a valid HTTPS URL, preset asset, or PNG/JPEG/WEBP image under 650KB.';
+      } else {
+        nextAvatar = avatarUrl.trim();
       }
-      nextAvatar = avatarUrl.trim();
+    }
+
+    if (Object.keys(fieldErrors).length > 0) {
+      const firstMsg = Object.values(fieldErrors)[0];
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.VALIDATION_ERROR,
+        message: firstMsg,
+        statusCode: 400,
+        fieldErrors,
+      });
     }
 
     const nextName =
@@ -670,17 +868,35 @@ app.patch('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
     res.json({ user: toAuthUser(updated) });
   } catch (err) {
     console.error('Update profile error:', err);
-    res.status(500).json({ error: 'Unable to update profile.' });
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.SERVER_ERROR,
+      message: 'Unable to update profile settings.',
+      statusCode: 500,
+    });
   }
 });
 
 app.post('/api/auth/me/password', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const { currentPassword, newPassword } = req.body ?? {};
-    if (typeof newPassword !== 'string' || newPassword.length < 8) {
-      return res
-        .status(400)
-        .json({ error: 'New password must be at least 8 characters.' });
+    const { currentPassword, newPassword, confirmPassword } = req.body ?? {};
+    const pwStrength = validatePasswordStrength(newPassword);
+    if (!pwStrength.valid) {
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.WEAK_PASSWORD,
+        message: pwStrength.message || 'Password requirements not met.',
+        statusCode: 400,
+        fieldErrors: {
+          newPassword: pwStrength.message || 'Password requirements not met.',
+        },
+      });
+    }
+    if (typeof confirmPassword === 'string' && newPassword !== confirmPassword) {
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.PASSWORD_MISMATCH,
+        message: 'Passwords do not match.',
+        statusCode: 400,
+        fieldErrors: { confirmPassword: 'Passwords do not match.' },
+      });
     }
 
     const [userRow] = await db
@@ -690,7 +906,11 @@ app.post('/api/auth/me/password', requireAuth, async (req: AuthRequest, res) => 
       .limit(1);
 
     if (!userRow) {
-      return res.status(404).json({ error: 'User account not found.' });
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.UNAUTHORIZED,
+        message: 'User account not found.',
+        statusCode: 404,
+      });
     }
 
     if (userRow.passwordHash) {
@@ -698,7 +918,12 @@ app.post('/api/auth/me/password', requireAuth, async (req: AuthRequest, res) => 
         typeof currentPassword !== 'string' ||
         !verifyPassword(currentPassword, userRow.passwordHash)
       ) {
-        return res.status(401).json({ error: 'Current password is incorrect.' });
+        return sendAuthError(res, {
+          code: AUTH_ERROR_CODES.INVALID_CREDENTIALS,
+          message: 'Current password is incorrect.',
+          statusCode: 401,
+          fieldErrors: { currentPassword: 'Current password is incorrect.' },
+        });
       }
     }
 
@@ -710,16 +935,22 @@ app.post('/api/auth/me/password', requireAuth, async (req: AuthRequest, res) => 
     res.json({ message: 'Password updated successfully.' });
   } catch (err) {
     console.error('Change password error:', err);
-    res.status(500).json({ error: 'Unable to change password.' });
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.SERVER_ERROR,
+      message: 'Unable to update password right now.',
+      statusCode: 500,
+    });
   }
 });
 
 app.post('/api/auth/me/deactivate', requireAuth, async (req: AuthRequest, res) => {
   try {
     if (req.authUser!.role === 'ADMIN') {
-      return res
-        .status(403)
-        .json({ error: 'Admin accounts cannot be self-deactivated.' });
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.FORBIDDEN,
+        message: 'Admin accounts cannot be self-deactivated.',
+        statusCode: 403,
+      });
     }
 
     const { password } = req.body ?? {};
@@ -730,14 +961,21 @@ app.post('/api/auth/me/deactivate', requireAuth, async (req: AuthRequest, res) =
       .limit(1);
 
     if (!userRow) {
-      return res.status(404).json({ error: 'Account not found.' });
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.UNAUTHORIZED,
+        message: 'Account not found.',
+        statusCode: 404,
+      });
     }
 
     if (userRow.passwordHash) {
       if (typeof password !== 'string' || !verifyPassword(password, userRow.passwordHash)) {
-        return res
-          .status(401)
-          .json({ error: 'Enter your current password to confirm deactivation.' });
+        return sendAuthError(res, {
+          code: AUTH_ERROR_CODES.INVALID_CREDENTIALS,
+          message: 'Enter your current password to confirm deactivation.',
+          statusCode: 401,
+          fieldErrors: { password: 'The password you entered is incorrect.' },
+        });
       }
     }
 
@@ -749,7 +987,11 @@ app.post('/api/auth/me/deactivate', requireAuth, async (req: AuthRequest, res) =
     res.json({ message: 'Account deactivated.' });
   } catch (err) {
     console.error('Deactivate account error:', err);
-    res.status(500).json({ error: 'Unable to deactivate account.' });
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.SERVER_ERROR,
+      message: 'Unable to deactivate account right now.',
+      statusCode: 500,
+    });
   }
 });
 

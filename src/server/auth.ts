@@ -4,6 +4,7 @@ import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import { users } from '../db/schema.ts';
 import { adminAuth } from '../lib/firebase-admin.ts';
+import { AUTH_ERROR_CODES, sendAuthError } from './auth-errors.ts';
 
 const EPHEMERAL_DEV_SECRET = crypto.randomBytes(32).toString('hex');
 
@@ -134,14 +135,15 @@ export function signSessionToken(
     email: string;
     role: string;
   },
-  secret: string = getSessionSecret()
+  secret: string = getSessionSecret(),
+  ttlMs: number = 1000 * 60 * 60 * 24 * 7
 ): string {
   const payload = {
     sub: user.id,
     uid: user.uid,
     email: user.email,
     role: user.role,
-    exp: Date.now() + 1000 * 60 * 60 * 24 * 7, // 7 days
+    exp: Date.now() + ttlMs,
   };
   const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const signature = crypto
@@ -151,18 +153,25 @@ export function signSessionToken(
   return `pd.${encoded}.${signature}`;
 }
 
-export function verifySessionToken(
-  token: string,
-  secret: string = getSessionSecret()
-): {
+export interface SessionTokenPayload {
   sub: number;
   uid: string;
   email: string;
   role: string;
-} | null {
-  if (!token.startsWith('pd.')) return null;
+}
+
+export type SessionTokenVerification =
+  | { status: 'VALID'; payload: SessionTokenPayload }
+  | { status: 'EXPIRED' }
+  | { status: 'INVALID' };
+
+export function verifySessionTokenWithStatus(
+  token: string,
+  secret: string = getSessionSecret()
+): SessionTokenVerification {
+  if (!token.startsWith('pd.')) return { status: 'INVALID' };
   const parts = token.split('.');
-  if (parts.length !== 3) return null;
+  if (parts.length !== 3) return { status: 'INVALID' };
   const [, encoded, signature] = parts;
   const expectedSig = crypto
     .createHmac('sha256', secret)
@@ -170,18 +179,31 @@ export function verifySessionToken(
     .digest('base64url');
   const sigBuf = Buffer.from(signature);
   const expBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expBuf.length) return null;
-  if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+  if (sigBuf.length !== expBuf.length) return { status: 'INVALID' };
+  if (!crypto.timingSafeEqual(sigBuf, expBuf)) return { status: 'INVALID' };
 
   try {
     const parsed = JSON.parse(
       Buffer.from(encoded, 'base64url').toString('utf8')
     );
-    if (!parsed.exp || Date.now() > parsed.exp) return null;
-    return parsed;
+    if (!parsed.exp || typeof parsed.sub !== 'number') {
+      return { status: 'INVALID' };
+    }
+    if (Date.now() > parsed.exp) {
+      return { status: 'EXPIRED' };
+    }
+    return { status: 'VALID', payload: parsed as SessionTokenPayload };
   } catch {
-    return null;
+    return { status: 'INVALID' };
   }
+}
+
+export function verifySessionToken(
+  token: string,
+  secret: string = getSessionSecret()
+): SessionTokenPayload | null {
+  const result = verifySessionTokenWithStatus(token, secret);
+  return result.status === 'VALID' ? result.payload : null;
 }
 
 export function resolveRoleAssignment(params: {
@@ -331,24 +353,45 @@ export function toAuthUser(row: typeof users.$inferSelect): AuthUser {
   };
 }
 
-export async function resolveAuthUserFromHeader(
+export type AuthResolutionResult =
+  | { status: 'OK'; user: AuthUser }
+  | { status: 'SESSION_EXPIRED' }
+  | { status: 'INACTIVE' }
+  | { status: 'UNVERIFIED_EMAIL'; message: string }
+  | { status: 'UNAUTHORIZED' };
+
+export async function resolveAuthUserWithStatus(
   authHeader?: string
-): Promise<AuthUser | null> {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+): Promise<AuthResolutionResult> {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return { status: 'UNAUTHORIZED' };
+  }
   const token = authHeader.slice('Bearer '.length).trim();
-  if (!token) return null;
+  if (!token) {
+    return { status: 'UNAUTHORIZED' };
+  }
 
   // 1. Check ProDrivers signed session token
   if (token.startsWith('pd.')) {
-    const decoded = verifySessionToken(token);
-    if (!decoded) return null;
+    const verified = verifySessionTokenWithStatus(token);
+    if (verified.status === 'EXPIRED') {
+      return { status: 'SESSION_EXPIRED' };
+    }
+    if (verified.status === 'INVALID') {
+      return { status: 'UNAUTHORIZED' };
+    }
     const rows = await db
       .select()
       .from(users)
-      .where(eq(users.id, decoded.sub))
+      .where(eq(users.id, verified.payload.sub))
       .limit(1);
-    if (rows.length === 0 || !rows[0].isActive) return null;
-    return toAuthUser(rows[0]);
+    if (rows.length === 0) {
+      return { status: 'UNAUTHORIZED' };
+    }
+    if (!rows[0].isActive) {
+      return { status: 'INACTIVE' };
+    }
+    return { status: 'OK', user: toAuthUser(rows[0]) };
   }
 
   // 2. Verify Firebase ID Token
@@ -362,12 +405,31 @@ export async function resolveAuthUserFromHeader(
       fullName: decodedToken.name || email.split('@')[0],
       avatarUrl: decodedToken.picture,
     });
-    if (!user.isActive) return null;
-    return user;
-  } catch (err) {
+    if (!user.isActive) {
+      return { status: 'INACTIVE' };
+    }
+    return { status: 'OK', user };
+  } catch (err: unknown) {
+    if (err instanceof EmailVerificationRequiredError) {
+      return { status: 'UNVERIFIED_EMAIL', message: err.message };
+    }
+    const fbCode =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    if (fbCode === 'auth/id-token-expired' || fbCode === 'auth/id-token-revoked') {
+      return { status: 'SESSION_EXPIRED' };
+    }
     console.error('Firebase token verification/sync failed:', err);
-    return null;
+    return { status: 'UNAUTHORIZED' };
   }
+}
+
+export async function resolveAuthUserFromHeader(
+  authHeader?: string
+): Promise<AuthUser | null> {
+  const result = await resolveAuthUserWithStatus(authHeader);
+  return result.status === 'OK' ? result.user : null;
 }
 
 export async function requireAuth(
@@ -376,27 +438,62 @@ export async function requireAuth(
   next: NextFunction
 ) {
   try {
-    const user = await resolveAuthUserFromHeader(req.headers.authorization);
-    if (!user) {
-      return res.status(401).json({ error: 'Authentication required.' });
+    const result = await resolveAuthUserWithStatus(req.headers.authorization);
+    if (result.status === 'SESSION_EXPIRED') {
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.SESSION_EXPIRED,
+        message: 'Your session has expired. Please sign in again.',
+        statusCode: 401,
+      });
     }
-    req.authUser = user;
+    if (result.status === 'INACTIVE') {
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.FORBIDDEN,
+        message: 'This account has been deactivated.',
+        statusCode: 403,
+      });
+    }
+    if (result.status === 'UNVERIFIED_EMAIL') {
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.FORBIDDEN,
+        message: result.message,
+        statusCode: 403,
+      });
+    }
+    if (result.status !== 'OK') {
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.UNAUTHORIZED,
+        message: 'Authentication required. Please sign in.',
+        statusCode: 401,
+      });
+    }
+    req.authUser = result.user;
     next();
   } catch (err) {
     console.error('Auth verification failed:', err);
-    return res.status(401).json({ error: 'Invalid or expired session.' });
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.UNAUTHORIZED,
+      message: 'Authentication could not be verified. Please sign in again.',
+      statusCode: 401,
+    });
   }
 }
 
 export function requireRole(...roles: AuthUser['role'][]) {
   return (req: AuthRequest, res: Response, next: NextFunction) => {
     if (!req.authUser) {
-      return res.status(401).json({ error: 'Authentication required.' });
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.UNAUTHORIZED,
+        message: 'Authentication required. Please sign in.',
+        statusCode: 401,
+      });
     }
     if (!roles.includes(req.authUser.role)) {
-      return res
-        .status(403)
-        .json({ error: 'You do not have permission for this action.' });
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.FORBIDDEN,
+        message: 'You do not have permission for this action.',
+        statusCode: 403,
+      });
     }
     next();
   };

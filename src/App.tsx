@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-route
 import { Footer } from './components/Footer';
 import { Navbar } from './components/Navbar';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { ToastProvider } from './context/ToastContext';
 import { AdminDashboard } from './pages/AdminDashboard';
 import { BookingDetailsPage } from './pages/BookingDetailsPage';
 import { BookingPage } from './pages/BookingPage';
@@ -26,7 +27,8 @@ function ProtectedRoute({
   children: React.ReactNode;
   allowedRoles?: string[];
 }) {
-  const { user, loading } = useAuth();
+  const { user, loading, sessionExpired } = useAuth();
+  const location = useLocation();
 
   if (loading) {
     return (
@@ -37,7 +39,16 @@ function ProtectedRoute({
   }
 
   if (!user) {
-    return <Navigate to="/login" replace />;
+    const redirectTarget = `${location.pathname}${location.search}`;
+    const loginParams = new URLSearchParams();
+    if (sessionExpired) {
+      loginParams.set('session', 'expired');
+    }
+    if (redirectTarget && redirectTarget !== '/') {
+      loginParams.set('redirect', redirectTarget);
+    }
+    const qs = loginParams.toString();
+    return <Navigate to={qs ? `/login?${qs}` : '/login'} replace />;
   }
 
   if (allowedRoles && !allowedRoles.includes(user.role)) {
@@ -134,9 +145,11 @@ function AppRoutes() {
 export default function App() {
   return (
     <BrowserRouter>
-      <AuthProvider>
-        <AppRoutes />
-      </AuthProvider>
+      <ToastProvider>
+        <AuthProvider>
+          <AppRoutes />
+        </AuthProvider>
+      </ToastProvider>
     </BrowserRouter>
   );
 }

@@ -10,6 +10,7 @@ import {
   Upload,
   UserCheck,
 } from 'lucide-react';
+import { AuthFormError } from '../components/auth/AuthFormError';
 import { DashboardShell, type DashboardNavItem } from '../components/DashboardShell';
 import {
   Button,
@@ -21,7 +22,9 @@ import {
   Textarea,
 } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
 import { apiRequest } from '../lib/api';
+import { normalizeAuthError } from '../lib/auth-errors';
 import { LAGOS_LOCATIONS, type DriverProfile } from '../lib/format';
 import {
   AVATAR_PRESETS,
@@ -49,6 +52,7 @@ const VEHICLE_FEATURES = [
 
 export function OnboardingPage() {
   const { user, refreshUser } = useAuth();
+  const { showToast } = useToast();
   const navigate = useNavigate();
 
   const [step, setStep] = useState(1);
@@ -137,13 +141,25 @@ export function OnboardingPage() {
           }
         }
       } catch (err: unknown) {
-        setError(err instanceof Error ? err.message : 'Unable to load onboarding state.');
+        const normalized = normalizeAuthError(
+          err,
+          'Unable to load onboarding state.'
+        );
+        setError(normalized.message);
+        if (normalized.isNetworkError) {
+          showToast({
+            id: 'network-error',
+            variant: 'error',
+            title: 'Connection error',
+            message: normalized.message,
+          });
+        }
       } finally {
         setLoading(false);
       }
     }
     load();
-  }, []);
+  }, [showToast]);
 
   const role = user?.role || 'CUSTOMER';
   const totalSteps = role === 'DRIVER' ? 3 : 2;
@@ -162,6 +178,7 @@ export function OnboardingPage() {
   ];
 
   async function completeOnboardingAndGo(targetRoute: string) {
+    if (saving) return;
     setSaving(true);
     setError(null);
     try {
@@ -172,7 +189,16 @@ export function OnboardingPage() {
       await refreshUser();
       navigate(targetRoute);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to finish setup.');
+      const normalized = normalizeAuthError(err, 'Unable to finish setup.');
+      setError(normalized.message);
+      if (normalized.isNetworkError) {
+        showToast({
+          id: 'network-error',
+          variant: 'error',
+          title: 'Connection error',
+          message: normalized.message,
+        });
+      }
     } finally {
       setSaving(false);
     }
@@ -180,6 +206,7 @@ export function OnboardingPage() {
 
   async function handleCustomerSave(e: React.FormEvent) {
     e.preventDefault();
+    if (saving) return;
     setError(null);
     setSaving(true);
     try {
@@ -196,7 +223,19 @@ export function OnboardingPage() {
       await refreshUser();
       setStep(2);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to save customer profile.');
+      const normalized = normalizeAuthError(
+        err,
+        'Unable to save customer profile.'
+      );
+      setError(normalized.message);
+      if (normalized.isNetworkError) {
+        showToast({
+          id: 'network-error',
+          variant: 'error',
+          title: 'Connection error',
+          message: normalized.message,
+        });
+      }
     } finally {
       setSaving(false);
     }
@@ -204,6 +243,7 @@ export function OnboardingPage() {
 
   async function handleDriverStep1(e: React.FormEvent) {
     e.preventDefault();
+    if (saving) return;
     setError(null);
     setSaving(true);
     try {
@@ -226,7 +266,19 @@ export function OnboardingPage() {
       await refreshUser();
       setStep(2);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to save driver details.');
+      const normalized = normalizeAuthError(
+        err,
+        'Unable to save driver details.'
+      );
+      setError(normalized.message);
+      if (normalized.isNetworkError) {
+        showToast({
+          id: 'network-error',
+          variant: 'error',
+          title: 'Connection error',
+          message: normalized.message,
+        });
+      }
     } finally {
       setSaving(false);
     }
@@ -234,6 +286,7 @@ export function OnboardingPage() {
 
   async function handleDriverStep2(e: React.FormEvent) {
     e.preventDefault();
+    if (saving) return;
     setError(null);
     setSaving(true);
     try {
@@ -255,7 +308,19 @@ export function OnboardingPage() {
       });
       setStep(3);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to save qualifications.');
+      const normalized = normalizeAuthError(
+        err,
+        'Unable to save qualifications.'
+      );
+      setError(normalized.message);
+      if (normalized.isNetworkError) {
+        showToast({
+          id: 'network-error',
+          variant: 'error',
+          title: 'Connection error',
+          message: normalized.message,
+        });
+      }
     } finally {
       setSaving(false);
     }
@@ -263,6 +328,7 @@ export function OnboardingPage() {
 
   async function handleDriverSubmitDoc(e: React.FormEvent) {
     e.preventDefault();
+    if (saving) return;
     setError(null);
     setMessage(null);
     if (docNumber.trim().length < 4) {
@@ -284,7 +350,16 @@ export function OnboardingPage() {
       setDocsCount((c) => c + 1);
       setMessage('Verification document submitted and queued for admin review.');
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Document upload failed.');
+      const normalized = normalizeAuthError(err, 'Document upload failed.');
+      setError(normalized.message);
+      if (normalized.isNetworkError) {
+        showToast({
+          id: 'network-error',
+          variant: 'error',
+          title: 'Connection error',
+          message: normalized.message,
+        });
+      }
     } finally {
       setSaving(false);
     }
@@ -292,6 +367,7 @@ export function OnboardingPage() {
 
   async function handleOwnerStep1(e: React.FormEvent) {
     e.preventDefault();
+    if (saving) return;
     setError(null);
     setSaving(true);
     try {
@@ -307,7 +383,19 @@ export function OnboardingPage() {
       await refreshUser();
       setStep(2);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to save contact info.');
+      const normalized = normalizeAuthError(
+        err,
+        'Unable to save contact info.'
+      );
+      setError(normalized.message);
+      if (normalized.isNetworkError) {
+        showToast({
+          id: 'network-error',
+          variant: 'error',
+          title: 'Connection error',
+          message: normalized.message,
+        });
+      }
     } finally {
       setSaving(false);
     }
@@ -315,6 +403,7 @@ export function OnboardingPage() {
 
   async function handleOwnerAddVehicle(e: React.FormEvent) {
     e.preventDefault();
+    if (saving) return;
     setError(null);
     setSaving(true);
     try {
@@ -340,7 +429,19 @@ export function OnboardingPage() {
       setVehiclesCount((c) => c + 1);
       await completeOnboardingAndGo('/dashboard/owner');
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to register vehicle.');
+      const normalized = normalizeAuthError(
+        err,
+        'Unable to register vehicle.'
+      );
+      setError(normalized.message);
+      if (normalized.isNetworkError) {
+        showToast({
+          id: 'network-error',
+          variant: 'error',
+          title: 'Connection error',
+          message: normalized.message,
+        });
+      }
       setSaving(false);
     }
   }
@@ -400,16 +501,8 @@ export function OnboardingPage() {
         </div>
       </Card>
 
-      {message ? (
-        <div className="mb-5 rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-sm text-emerald-900">
-          {message}
-        </div>
-      ) : null}
-      {error ? (
-        <div className="mb-5 rounded-xl border border-red-200 bg-red-50 p-3.5 text-sm text-red-700">
-          {error}
-        </div>
-      ) : null}
+      <AuthFormError variant="success" message={message} className="mb-5" />
+      <AuthFormError message={error} className="mb-5" />
 
       {loading ? (
         <div className="h-64 animate-pulse rounded-2xl bg-white border border-slate-200" />

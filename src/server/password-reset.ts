@@ -1,4 +1,12 @@
 import crypto from 'node:crypto';
+import {
+  AUTH_ERROR_CODES,
+  isValidEmailFormat,
+  normalizeEmailInput,
+  validatePasswordStrength,
+  type AuthErrorCode,
+  type AuthFieldErrors,
+} from './auth-errors.ts';
 import type { MailTransport } from './mailer.ts';
 
 export const RESET_CODE_TTL_MINUTES = 15;
@@ -41,6 +49,7 @@ export interface PasswordResetRepository {
 
 export class RateLimitError extends Error {
   readonly statusCode = 429;
+  readonly code: AuthErrorCode = AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS;
   readonly retryAfterSeconds: number;
 
   constructor(message: string, retryAfterSeconds: number) {
@@ -52,11 +61,20 @@ export class RateLimitError extends Error {
 
 export class ResetValidationError extends Error {
   readonly statusCode: number;
+  readonly code: AuthErrorCode;
+  readonly fieldErrors?: AuthFieldErrors;
 
-  constructor(message: string, statusCode = 400) {
+  constructor(
+    message: string,
+    statusCode = 400,
+    code: AuthErrorCode = AUTH_ERROR_CODES.VALIDATION_ERROR,
+    fieldErrors?: AuthFieldErrors
+  ) {
     super(message);
     this.name = 'ResetValidationError';
     this.statusCode = statusCode;
+    this.code = code;
+    this.fieldErrors = fieldErrors;
   }
 }
 
@@ -197,6 +215,7 @@ export class PasswordResetService {
   private readonly repo: PasswordResetRepository;
   private readonly mailer: MailTransport;
   private readonly hashPasswordFn: (password: string) => string;
+  private readonly nowFn: () => number;
   readonly limiter: ResetRateLimiter;
 
   constructor(params: {
@@ -204,20 +223,27 @@ export class PasswordResetService {
     mailer: MailTransport;
     hashPasswordFn: (password: string) => string;
     limiter?: ResetRateLimiter;
+    nowFn?: () => number;
   }) {
     this.repo = params.repo;
     this.mailer = params.mailer;
     this.hashPasswordFn = params.hashPasswordFn;
     this.limiter = params.limiter ?? new ResetRateLimiter();
+    this.nowFn = params.nowFn ?? (() => Date.now());
   }
 
   async requestReset(params: {
     email: string;
     clientIp: string;
   }): Promise<{ message: string }> {
-    const normalizedEmail = String(params.email || '').trim().toLowerCase();
-    if (!normalizedEmail || !normalizedEmail.includes('@') || normalizedEmail.length > 254) {
-      throw new ResetValidationError('Valid email address is required.', 400);
+    const normalizedEmail = normalizeEmailInput(params.email);
+    if (!isValidEmailFormat(normalizedEmail)) {
+      throw new ResetValidationError(
+        'Enter a valid email address.',
+        400,
+        AUTH_ERROR_CODES.INVALID_EMAIL,
+        { email: 'Enter a valid email address.' }
+      );
     }
 
     const safeIp = (params.clientIp || 'unknown').trim();
@@ -228,7 +254,7 @@ export class PasswordResetService {
       key: `req:ip:${safeIp}`,
       windowMs: 15 * 60 * 1000,
       maxHits: 12,
-      message: 'Too many password reset requests from this network. Please wait before trying again.',
+      message: 'Too many attempts. Please try again later.',
     });
 
     this.limiter.checkAndRecord({
@@ -236,7 +262,7 @@ export class PasswordResetService {
       windowMs: 60 * 60 * 1000,
       maxHits: 4,
       cooldownMs: 60 * 1000,
-      message: 'Please wait at least 60 seconds before requesting another reset code for this email.',
+      message: 'Please wait at least 60 seconds before requesting another reset code.',
     });
 
     const user = await this.repo.findUserByEmail(normalizedEmail);
@@ -246,7 +272,9 @@ export class PasswordResetService {
 
     const resetCode = generateResetCode();
     const tokenHash = hashResetCode(resetCode);
-    const expiresAt = new Date(Date.now() + RESET_CODE_TTL_MINUTES * 60 * 1000);
+    const expiresAt = new Date(
+      this.nowFn() + RESET_CODE_TTL_MINUTES * 60 * 1000
+    );
 
     await this.repo.invalidateUnusedTokensForUser(user.id);
     await this.repo.insertResetToken({
@@ -271,22 +299,48 @@ export class PasswordResetService {
     email: string;
     code: string;
     newPassword: string;
+    confirmPassword?: string;
     clientIp: string;
   }): Promise<{ message: string }> {
-    const normalizedEmail = String(params.email || '').trim().toLowerCase();
+    const normalizedEmail = normalizeEmailInput(params.email);
     const normalizedCode = normalizeResetCodeInput(params.code);
-    const newPassword = String(params.newPassword || '');
+    const newPassword = typeof params.newPassword === 'string' ? params.newPassword : '';
+    const fieldErrors: AuthFieldErrors = {};
 
+    if (!isValidEmailFormat(normalizedEmail)) {
+      fieldErrors.email = 'Enter a valid email address.';
+    }
+    if (!normalizedCode) {
+      fieldErrors.code = 'Enter the reset code sent to your email.';
+    }
+    const pwStrength = validatePasswordStrength(newPassword);
+    if (!pwStrength.valid) {
+      fieldErrors.newPassword = pwStrength.message || 'Password requirements not met.';
+    }
     if (
-      !normalizedEmail ||
-      !normalizedEmail.includes('@') ||
-      !normalizedCode ||
-      newPassword.length < 8
+      typeof params.confirmPassword === 'string' &&
+      newPassword !== params.confirmPassword
     ) {
-      throw new ResetValidationError(
-        'Email, reset code, and a new password (8+ characters) are required.',
-        400
-      );
+      fieldErrors.confirmPassword = 'Passwords do not match.';
+    }
+
+    if (Object.keys(fieldErrors).length > 0) {
+      let code: AuthErrorCode = AUTH_ERROR_CODES.VALIDATION_ERROR;
+      let message = 'Please fix the highlighted fields and try again.';
+      if (fieldErrors.confirmPassword && Object.keys(fieldErrors).length === 1) {
+        code = AUTH_ERROR_CODES.PASSWORD_MISMATCH;
+        message = fieldErrors.confirmPassword;
+      } else if (fieldErrors.newPassword && Object.keys(fieldErrors).length === 1) {
+        code = AUTH_ERROR_CODES.WEAK_PASSWORD;
+        message = fieldErrors.newPassword;
+      } else if (fieldErrors.email && Object.keys(fieldErrors).length === 1) {
+        code = AUTH_ERROR_CODES.INVALID_EMAIL;
+        message = fieldErrors.email;
+      } else if (fieldErrors.code && Object.keys(fieldErrors).length === 1) {
+        code = AUTH_ERROR_CODES.INVALID_RESET_TOKEN;
+        message = fieldErrors.code;
+      }
+      throw new ResetValidationError(message, 400, code, fieldErrors);
     }
 
     const safeIp = (params.clientIp || 'unknown').trim();
@@ -295,7 +349,7 @@ export class PasswordResetService {
       key: `confirm:ip:${safeIp}`,
       windowMs: 15 * 60 * 1000,
       maxFailures: 15,
-      message: 'Too many failed reset attempts from this network. Please try again later.',
+      message: 'Too many attempts. Please try again later.',
     });
 
     this.limiter.assertNotLocked({
@@ -313,12 +367,20 @@ export class PasswordResetService {
         ? await this.repo.findLatestTokenForUser(user.id, tokenHash)
         : null;
 
+    const isTokenExpired = Boolean(
+      user &&
+        user.isActive &&
+        tokenRow &&
+        tokenRow.usedAt === null &&
+        tokenRow.expiresAt.getTime() < this.nowFn()
+    );
+
     if (
       !user ||
       !user.isActive ||
       !tokenRow ||
       tokenRow.usedAt !== null ||
-      tokenRow.expiresAt.getTime() < Date.now()
+      isTokenExpired
     ) {
       this.limiter.recordFailure({
         key: `confirm:ip:${safeIp}`,
@@ -337,7 +399,20 @@ export class PasswordResetService {
           emailFailures.retryAfterSeconds
         );
       }
-      throw new ResetValidationError('Invalid or expired reset code.', 400);
+      if (isTokenExpired) {
+        throw new ResetValidationError(
+          'This reset code has expired. Request a new code to continue.',
+          400,
+          AUTH_ERROR_CODES.RESET_TOKEN_EXPIRED,
+          { code: 'This reset code has expired. Request a new code.' }
+        );
+      }
+      throw new ResetValidationError(
+        'The reset code you entered is invalid. Check your email or request a new code.',
+        400,
+        AUTH_ERROR_CODES.INVALID_RESET_TOKEN,
+        { code: 'The reset code you entered is invalid.' }
+      );
     }
 
     const passwordHash = this.hashPasswordFn(newPassword);

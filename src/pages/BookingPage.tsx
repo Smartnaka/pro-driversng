@@ -6,6 +6,8 @@ import {
   CreditCard,
   ShieldCheck,
 } from 'lucide-react';
+import { AuthFormError } from '../components/auth/AuthFormError';
+import { GoogleIcon } from '../components/auth/GoogleIcon';
 import { RouteMapPreview } from '../components/RouteMapPreview';
 import {
   Button,
@@ -17,6 +19,7 @@ import {
 } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/api';
+import { normalizeAuthError } from '../lib/auth-errors';
 import {
   formatNaira,
   LAGOS_LOCATIONS,
@@ -74,6 +77,8 @@ export function BookingPage() {
 
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [googleSigningIn, setGoogleSigningIn] = useState(false);
+  const [googleSignInError, setGoogleSignInError] = useState<string | null>(null);
 
   const [createdBooking, setCreatedBooking] = useState<{
     id: number;
@@ -657,9 +662,32 @@ export function BookingPage() {
                       type="button"
                       size="sm"
                       variant="outline"
-                      onClick={() => loginWithGoogle()}
+                      disabled={googleSigningIn}
+                      onClick={async () => {
+                        if (googleSigningIn) return;
+                        setGoogleSignInError(null);
+                        setGoogleSigningIn(true);
+                        try {
+                          await loginWithGoogle();
+                        } catch (err: unknown) {
+                          const normalized = normalizeAuthError(
+                            err,
+                            'Google Sign-In failed.'
+                          );
+                          setGoogleSignInError(normalized.message);
+                        } finally {
+                          setGoogleSigningIn(false);
+                        }
+                      }}
                     >
-                      Quick Google Sign-In
+                      {googleSigningIn ? (
+                        'Connecting to Google...'
+                      ) : (
+                        <>
+                          <GoogleIcon />
+                          <span>Quick Google Sign-In</span>
+                        </>
+                      )}
                     </Button>
                     <Link to="/login?redirect=/book">
                       <Button type="button" size="sm" variant="secondary">
@@ -671,11 +699,14 @@ export function BookingPage() {
               </div>
 
               {!user ? (
-                <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50/70 p-3.5 text-xs text-amber-900">
-                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
-                  <span>
-                    Sign in with Google or your ProDrivers account before submitting so your reservation is securely attached to your customer dashboard.
-                  </span>
+                <div className="space-y-3">
+                  <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50/70 p-3.5 text-xs text-amber-900">
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                    <span>
+                      Sign in with Google or your ProDrivers account before submitting so your reservation is securely attached to your customer dashboard.
+                    </span>
+                  </div>
+                  <AuthFormError message={googleSignInError} />
                 </div>
               ) : null}
 

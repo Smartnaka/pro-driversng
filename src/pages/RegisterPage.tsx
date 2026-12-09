@@ -1,8 +1,24 @@
 import React, { useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Check, Eye, EyeOff } from 'lucide-react';
+import {
+  AuthFieldError,
+  AuthFormError,
+  authFieldErrorId,
+  authInputErrorClass,
+  getFieldA11yProps,
+} from '../components/auth/AuthFormError';
+import { GoogleIcon } from '../components/auth/GoogleIcon';
 import { Button, Card, Input, Select } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
+import {
+  AUTH_ERROR_CODES,
+  checkPasswordRules,
+  normalizeAuthError,
+  validateRegisterFields,
+  type AuthFieldErrors,
+} from '../lib/auth-errors';
 import { LAGOS_LOCATIONS } from '../lib/format';
 import { getPostAuthRoute } from './LoginPage';
 
@@ -14,17 +30,20 @@ const ROLE_OPTIONS: {
   {
     id: 'CUSTOMER',
     label: 'Customer',
-    summary: 'Hire vetted Lagos drivers, rent vehicles, and manage your trip payments.',
+    summary:
+      'Hire vetted Lagos drivers, rent vehicles, and manage your trip payments.',
   },
   {
     id: 'DRIVER',
     label: 'Professional Driver',
-    summary: 'List your driving profile, upload licence & LASDRI credentials, and accept trips.',
+    summary:
+      'List your driving profile, upload licence & LASDRI credentials, and accept trips.',
   },
   {
     id: 'VEHICLE_OWNER',
     label: 'Vehicle Owner',
-    summary: 'Register vehicles for self-drive or chauffeur rentals and track fleet payouts.',
+    summary:
+      'Register vehicles for self-drive or chauffeur rentals and track fleet payouts.',
   },
 ];
 
@@ -37,6 +56,7 @@ export function RegisterPage() {
       : 'CUSTOMER';
 
   const { registerAccount, loginWithGoogle } = useAuth();
+  const { showToast } = useToast();
   const navigate = useNavigate();
 
   const [role, setRole] = useState<'CUSTOMER' | 'DRIVER' | 'VEHICLE_OWNER'>(
@@ -46,45 +66,63 @@ export function RegisterPage() {
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('+234 ');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [location, setLocation] = useState(LAGOS_LOCATIONS[0]);
   const [companyName, setCompanyName] = useState('');
   const [yearsExperience, setYearsExperience] = useState(5);
-  const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<AuthFieldErrors>({});
+  const [formError, setFormError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [googleSubmitting, setGoogleSubmitting] = useState(false);
 
-  const hasMinLength = password.length >= 8;
-  const hasLetter = /[a-zA-Z]/.test(password);
-  const hasNumber = /\d/.test(password);
+  const isBusy = submitting || googleSubmitting;
+  const pwRules = checkPasswordRules(password);
+
+  function clearFieldError(field: string) {
+    setFieldErrors((prev) => {
+      if (!prev[field]) return prev;
+      const next = { ...prev };
+      delete next[field];
+      return next;
+    });
+    if (formError) {
+      setFormError(null);
+      setErrorCode(null);
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    setError(null);
+    if (isBusy) return;
+
+    setFormError(null);
+    setErrorCode(null);
     setSuccess(null);
 
-    if (fullName.trim().length < 2) {
-      setError('Enter your full name (at least 2 characters).');
-      return;
-    }
-    if (!email.trim().includes('@')) {
-      setError('Enter a valid email address.');
-      return;
-    }
-    if (phone.replace(/\D/g, '').length < 7) {
-      setError('Enter a valid contact phone number.');
-      return;
-    }
-    if (!hasMinLength) {
-      setError('Password must be at least 8 characters long.');
+    const validationErrors = validateRegisterFields({
+      fullName,
+      email,
+      phone,
+      password,
+      confirmPassword,
+    });
+    if (Object.keys(validationErrors).length > 0) {
+      setFieldErrors(validationErrors);
+      setFormError('Check the highlighted fields and try again.');
       return;
     }
 
+    setFieldErrors({});
     setSubmitting(true);
     try {
       const created = await registerAccount({
         email: email.trim(),
         password,
+        confirmPassword,
         fullName: fullName.trim(),
         phone: phone.trim(),
         role,
@@ -95,25 +133,51 @@ export function RegisterPage() {
       setSuccess('Account created. Taking you to onboarding...');
       navigate(getPostAuthRoute(created), { replace: true });
     } catch (err: unknown) {
-      setError(
-        err instanceof Error ? err.message : 'Unable to complete registration.'
+      const normalized = normalizeAuthError(
+        err,
+        'Unable to complete registration.'
       );
+      setFieldErrors(normalized.fieldErrors);
+      setErrorCode(normalized.code);
+      setFormError(normalized.message);
+      if (normalized.isNetworkError) {
+        showToast({
+          id: 'network-error',
+          variant: 'error',
+          title: 'Connection error',
+          message: normalized.message,
+        });
+      }
     } finally {
       setSubmitting(false);
     }
   }
 
   async function handleGoogleRegister() {
-    setError(null);
+    if (isBusy) return;
+
+    setFormError(null);
+    setErrorCode(null);
+    setFieldErrors({});
     setSuccess(null);
-    setSubmitting(true);
+    setGoogleSubmitting(true);
     try {
       const signed = await loginWithGoogle(role);
       navigate(getPostAuthRoute(signed), { replace: true });
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Google Sign-Up failed.');
+      const normalized = normalizeAuthError(err, 'Google Sign-Up failed.');
+      setErrorCode(normalized.code);
+      setFormError(normalized.message);
+      if (normalized.isNetworkError) {
+        showToast({
+          id: 'network-error',
+          variant: 'error',
+          title: 'Connection error',
+          message: normalized.message,
+        });
+      }
     } finally {
-      setSubmitting(false);
+      setGoogleSubmitting(false);
     }
   }
 
@@ -122,14 +186,14 @@ export function RegisterPage() {
   return (
     <div className="mx-auto max-w-2xl px-4 py-12 sm:px-6 lg:py-14">
       <Card className="p-6 sm:p-8">
-        <h1 className="font-display text-2xl font-bold text-[#111315]">
+        <h1 className="font-display text-2xl font-bold text-[var(--pd-ink)]">
           Create a ProDrivers Account
         </h1>
-        <p className="mt-1.5 text-sm text-slate-600">
+        <p className="mt-1.5 text-sm text-[var(--pd-ink-muted)]">
           Select your account type to tailor your onboarding and workspace.
         </p>
 
-        <div className="mt-5 grid grid-cols-3 gap-1.5 rounded-xl bg-[#F5F6F8] p-1">
+        <div className="mt-5 grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--pd-surface-muted)] p-1">
           {ROLE_OPTIONS.map((opt) => (
             <button
               key={opt.id}
@@ -137,26 +201,20 @@ export function RegisterPage() {
               onClick={() => setRole(opt.id)}
               className={`rounded-lg px-2 py-2.5 text-xs font-medium transition-colors whitespace-nowrap truncate cursor-pointer ${
                 role === opt.id
-                  ? 'bg-white text-[#111315] shadow-sm'
-                  : 'text-slate-600 hover:text-[#111315]'
+                  ? 'bg-white text-[var(--pd-ink)] shadow-sm'
+                  : 'text-[var(--pd-ink-muted)] hover:text-[var(--pd-ink)]'
               }`}
             >
               {opt.label}
             </button>
           ))}
         </div>
-        <p className="mt-2.5 text-xs text-slate-600">{activeRoleInfo.summary}</p>
+        <p className="mt-2.5 text-xs text-[var(--pd-ink-muted)]">
+          {activeRoleInfo.summary}
+        </p>
 
         {success ? (
-          <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900">
-            {success}
-          </div>
-        ) : null}
-
-        {error ? (
-          <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-700">
-            {error}
-          </div>
+          <AuthFormError variant="success" message={success} className="mt-4" />
         ) : null}
 
         <div className="mt-5">
@@ -164,24 +222,31 @@ export function RegisterPage() {
             type="button"
             variant="outline"
             className="w-full"
-            disabled={submitting}
+            disabled={isBusy}
             onClick={handleGoogleRegister}
           >
-            Continue with Google as {activeRoleInfo.label}
+            <GoogleIcon />
+            <span>
+              {googleSubmitting
+                ? 'Connecting to Google...'
+                : `Continue with Google as ${activeRoleInfo.label}`}
+            </span>
           </Button>
         </div>
 
         <div className="my-5 flex items-center gap-3">
-          <div className="h-px flex-1 bg-slate-200" />
-          <span className="text-xs text-slate-400">or register with email</span>
-          <div className="h-px flex-1 bg-slate-200" />
+          <div className="h-px flex-1 bg-[var(--pd-border)]" />
+          <span className="text-xs text-[var(--pd-ink-subtle)]">
+            or register with email
+          </span>
+          <div className="h-px flex-1 bg-[var(--pd-border)]" />
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4" noValidate>
           <div>
             <label
               htmlFor="reg-fullname"
-              className="mb-1.5 block text-xs font-medium text-slate-700"
+              className="mb-1.5 block text-xs font-medium text-[var(--pd-ink-muted)]"
             >
               Full Name
             </label>
@@ -189,9 +254,18 @@ export function RegisterPage() {
               id="reg-fullname"
               autoComplete="name"
               value={fullName}
-              onChange={(e) => setFullName(e.target.value)}
+              onChange={(e) => {
+                setFullName(e.target.value);
+                clearFieldError('fullName');
+              }}
               placeholder="Chinedu Okafor"
+              className={authInputErrorClass(Boolean(fieldErrors.fullName))}
+              {...getFieldA11yProps('reg-fullname', fieldErrors.fullName)}
               required
+            />
+            <AuthFieldError
+              id={authFieldErrorId('reg-fullname')}
+              message={fieldErrors.fullName}
             />
           </div>
 
@@ -199,7 +273,7 @@ export function RegisterPage() {
             <div>
               <label
                 htmlFor="reg-email"
-                className="mb-1.5 block text-xs font-medium text-slate-700"
+                className="mb-1.5 block text-xs font-medium text-[var(--pd-ink-muted)]"
               >
                 Email Address
               </label>
@@ -208,15 +282,24 @@ export function RegisterPage() {
                 type="email"
                 autoComplete="email"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  clearFieldError('email');
+                }}
                 placeholder="you@domain.ng"
+                className={authInputErrorClass(Boolean(fieldErrors.email))}
+                {...getFieldA11yProps('reg-email', fieldErrors.email)}
                 required
+              />
+              <AuthFieldError
+                id={authFieldErrorId('reg-email')}
+                message={fieldErrors.email}
               />
             </div>
             <div>
               <label
                 htmlFor="reg-phone"
-                className="mb-1.5 block text-xs font-medium text-slate-700"
+                className="mb-1.5 block text-xs font-medium text-[var(--pd-ink-muted)]"
               >
                 Phone Number
               </label>
@@ -225,9 +308,18 @@ export function RegisterPage() {
                 type="tel"
                 autoComplete="tel"
                 value={phone}
-                onChange={(e) => setPhone(e.target.value)}
+                onChange={(e) => {
+                  setPhone(e.target.value);
+                  clearFieldError('phone');
+                }}
                 placeholder="+234 803 000 0000"
+                className={authInputErrorClass(Boolean(fieldErrors.phone))}
+                {...getFieldA11yProps('reg-phone', fieldErrors.phone)}
                 required
+              />
+              <AuthFieldError
+                id={authFieldErrorId('reg-phone')}
+                message={fieldErrors.phone}
               />
             </div>
           </div>
@@ -237,7 +329,7 @@ export function RegisterPage() {
               <div>
                 <label
                   htmlFor="reg-location"
-                  className="mb-1.5 block text-xs font-medium text-slate-700"
+                  className="mb-1.5 block text-xs font-medium text-[var(--pd-ink-muted)]"
                 >
                   Primary Lagos Base
                 </label>
@@ -257,7 +349,7 @@ export function RegisterPage() {
                 <div>
                   <label
                     htmlFor="reg-exp"
-                    className="mb-1.5 block text-xs font-medium text-slate-700"
+                    className="mb-1.5 block text-xs font-medium text-[var(--pd-ink-muted)]"
                   >
                     Years of Experience
                   </label>
@@ -276,7 +368,7 @@ export function RegisterPage() {
                 <div>
                   <label
                     htmlFor="reg-company"
-                    className="mb-1.5 block text-xs font-medium text-slate-700"
+                    className="mb-1.5 block text-xs font-medium text-[var(--pd-ink-muted)]"
                   >
                     Fleet / Company Name
                   </label>
@@ -291,75 +383,168 @@ export function RegisterPage() {
             </div>
           ) : null}
 
-          <div>
-            <label
-              htmlFor="reg-password"
-              className="mb-1.5 block text-xs font-medium text-slate-700"
-            >
-              Password
-            </label>
-            <div className="relative">
-              <Input
-                id="reg-password"
-                type={showPassword ? 'text' : 'password'}
-                autoComplete="new-password"
-                minLength={8}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Create a secure password"
-                className="pr-11"
-                required
-              />
-              <button
-                type="button"
-                onClick={() => setShowPassword((prev) => !prev)}
-                className="absolute inset-y-0 right-0 flex w-11 items-center justify-center text-slate-500 hover:text-[#111315] cursor-pointer"
-                aria-label={showPassword ? 'Hide password' : 'Show password'}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="reg-password"
+                className="mb-1.5 block text-xs font-medium text-[var(--pd-ink-muted)]"
               >
-                {showPassword ? (
-                  <EyeOff className="h-4 w-4" />
-                ) : (
-                  <Eye className="h-4 w-4" />
-                )}
-              </button>
+                Password
+              </label>
+              <div className="relative">
+                <Input
+                  id="reg-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  minLength={8}
+                  value={password}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setPassword(nextVal);
+                    clearFieldError('password');
+                    if (
+                      fieldErrors.confirmPassword &&
+                      nextVal === confirmPassword
+                    ) {
+                      clearFieldError('confirmPassword');
+                    }
+                  }}
+                  placeholder="Create a secure password"
+                  className={`pr-11 ${authInputErrorClass(Boolean(fieldErrors.password))}`}
+                  {...getFieldA11yProps('reg-password', fieldErrors.password)}
+                  required
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  className="absolute inset-y-0 right-0 flex w-11 items-center justify-center text-[var(--pd-ink-subtle)] hover:text-[var(--pd-ink)] cursor-pointer"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                >
+                  {showPassword ? (
+                    <EyeOff className="h-4 w-4" />
+                  ) : (
+                    <Eye className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
+              <AuthFieldError
+                id={authFieldErrorId('reg-password')}
+                message={fieldErrors.password}
+              />
             </div>
 
-            <div className="mt-2.5 grid grid-cols-1 gap-1.5 text-xs sm:grid-cols-3">
-              {[
-                { ok: hasMinLength, label: '8+ characters (required)' },
-                { ok: hasLetter, label: 'Includes a letter' },
-                { ok: hasNumber, label: 'Includes a number' },
-              ].map((req) => (
-                <div
-                  key={req.label}
-                  className={`flex items-center gap-1.5 ${
-                    req.ok ? 'text-emerald-700 font-medium' : 'text-slate-500'
-                  }`}
+            <div>
+              <label
+                htmlFor="reg-confirm-password"
+                className="mb-1.5 block text-xs font-medium text-[var(--pd-ink-muted)]"
+              >
+                Confirm Password
+              </label>
+              <div className="relative">
+                <Input
+                  id="reg-confirm-password"
+                  type={showConfirmPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  minLength={8}
+                  value={confirmPassword}
+                  onChange={(e) => {
+                    setConfirmPassword(e.target.value);
+                    clearFieldError('confirmPassword');
+                  }}
+                  placeholder="Re-enter your password"
+                  className={`pr-11 ${authInputErrorClass(Boolean(fieldErrors.confirmPassword))}`}
+                  {...getFieldA11yProps(
+                    'reg-confirm-password',
+                    fieldErrors.confirmPassword
+                  )}
+                  required
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowConfirmPassword((prev) => !prev)}
+                  className="absolute inset-y-0 right-0 flex w-11 items-center justify-center text-[var(--pd-ink-subtle)] hover:text-[var(--pd-ink)] cursor-pointer"
+                  aria-label={
+                    showConfirmPassword
+                      ? 'Hide confirm password'
+                      : 'Show confirm password'
+                  }
                 >
-                  <Check
-                    className={`h-3.5 w-3.5 shrink-0 ${
-                      req.ok ? 'opacity-100' : 'opacity-35'
-                    }`}
-                  />
-                  <span>{req.label}</span>
-                </div>
-              ))}
+                  {showConfirmPassword ? (
+                    <EyeOff className="h-4 w-4" />
+                  ) : (
+                    <Eye className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
+              <AuthFieldError
+                id={authFieldErrorId('reg-confirm-password')}
+                message={fieldErrors.confirmPassword}
+              />
             </div>
           </div>
+
+          <div className="grid grid-cols-1 gap-1.5 text-xs sm:grid-cols-3">
+            {[
+              { ok: pwRules.hasMinLength, label: '8+ characters' },
+              { ok: pwRules.hasLetter, label: 'Includes a letter' },
+              { ok: pwRules.hasNumber, label: 'Includes a number' },
+            ].map((req) => (
+              <div
+                key={req.label}
+                className={`flex items-center gap-1.5 ${
+                  req.ok
+                    ? 'font-medium text-[var(--pd-primary)]'
+                    : 'text-[var(--pd-ink-subtle)]'
+                }`}
+              >
+                <Check
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    req.ok ? 'opacity-100' : 'opacity-35'
+                  }`}
+                />
+                <span>{req.label}</span>
+              </div>
+            ))}
+          </div>
+
+          <AuthFormError
+            message={formError}
+            action={
+              errorCode === AUTH_ERROR_CODES.EMAIL_ALREADY_EXISTS ? (
+                <div className="flex flex-wrap gap-3 text-xs">
+                  <Link
+                    to="/login"
+                    className="font-semibold text-[var(--pd-primary)] underline"
+                  >
+                    Sign in instead
+                  </Link>
+                  <Link
+                    to="/reset-password"
+                    className="font-semibold text-[var(--pd-ink)] underline"
+                  >
+                    Reset password
+                  </Link>
+                </div>
+              ) : undefined
+            }
+          />
 
           <Button
             type="submit"
             variant="primary"
             className="w-full"
-            disabled={submitting}
+            disabled={isBusy}
           >
             {submitting ? 'Creating Account...' : 'Create Account & Continue'}
           </Button>
         </form>
 
-        <p className="mt-6 text-center text-xs text-slate-600">
+        <p className="mt-6 text-center text-xs text-[var(--pd-ink-muted)]">
           Already registered?{' '}
-          <Link to="/login" className="font-semibold text-emerald-700 hover:underline">
+          <Link
+            to="/login"
+            className="font-semibold text-[var(--pd-primary)] hover:underline"
+          >
             Sign in
           </Link>
         </p>

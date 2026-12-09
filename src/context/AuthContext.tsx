@@ -12,8 +12,14 @@ import {
   signOut as firebaseSignOut,
   type User as FirebaseUser,
 } from 'firebase/auth';
-import { apiRequest, registerTokenGetter } from '../lib/api';
+import {
+  apiRequest,
+  registerSessionExpiredHandler,
+  registerTokenGetter,
+} from '../lib/api';
+import { ApiError, normalizeAuthError } from '../lib/auth-errors';
 import { auth, googleAuthProvider } from '../lib/firebase';
+import { useToast } from './ToastContext';
 
 export interface NotificationPrefs {
   bookingAlerts: boolean;
@@ -39,11 +45,14 @@ export interface AppUser {
 interface AuthContextValue {
   user: AppUser | null;
   loading: boolean;
+  sessionExpired: boolean;
+  clearSessionExpired: () => void;
   loginWithGoogle: (requestedRole?: string) => Promise<AppUser>;
   loginWithPassword: (email: string, password: string) => Promise<AppUser>;
   registerAccount: (payload: {
     email: string;
     password: string;
+    confirmPassword?: string;
     fullName: string;
     phone?: string;
     role: 'CUSTOMER' | 'DRIVER' | 'VEHICLE_OWNER';
@@ -57,43 +66,33 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
-function mapFirebaseAuthError(err: unknown): Error {
-  const code =
-    typeof err === 'object' && err !== null && 'code' in err
-      ? String((err as { code?: unknown }).code || '')
-      : '';
-
-  switch (code) {
-    case 'auth/popup-blocked':
-      return new Error(
-        'Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.'
-      );
-    case 'auth/popup-closed-by-user':
-      return new Error(
-        'The Google sign-in window was closed before completing sign-in.'
-      );
-    case 'auth/cancelled-popup-request':
-      return new Error('Google sign-in was cancelled. Please try again.');
-    case 'auth/unauthorized-domain':
-      return new Error(
-        'This domain is not authorized for Google Sign-In. Open the app from the authorized preview URL or use email sign-in.'
-      );
-    case 'auth/network-request-failed':
-      return new Error(
-        'Network error while connecting to Google Sign-In. Please check your connection and try again.'
-      );
-    default:
-      return err instanceof Error ? err : new Error('Google Sign-In failed.');
-  }
+function toApiError(err: unknown, fallbackMessage: string): ApiError {
+  if (err instanceof ApiError) return err;
+  const normalized = normalizeAuthError(err, fallbackMessage);
+  return new ApiError({
+    status: normalized.status ?? (normalized.isNetworkError ? 0 : 400),
+    code: normalized.code,
+    message: normalized.message,
+    fieldErrors: normalized.fieldErrors,
+    retryAfterSeconds: normalized.retryAfterSeconds,
+  });
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const { showToast } = useToast();
   const [user, setUser] = useState<AppUser | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [sessionExpired, setSessionExpired] = useState<boolean>(false);
+
   // Session token stored strictly in React/JS memory (never localStorage)
   const memoryTokenRef = useRef<string | null>(null);
   const firebaseUserRef = useRef<FirebaseUser | null>(null);
   const googleLoginInFlightRef = useRef<boolean>(false);
+  const hadActiveSessionRef = useRef<boolean>(false);
+
+  const clearSessionExpired = useCallback(() => {
+    setSessionExpired(false);
+  }, []);
 
   const getBearerToken = useCallback(async (): Promise<string | null> => {
     if (memoryTokenRef.current) {
@@ -109,17 +108,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     registerTokenGetter(getBearerToken);
   }, [getBearerToken]);
 
+  useEffect(() => {
+    registerSessionExpiredHandler((err) => {
+      const wasActive = hadActiveSessionRef.current;
+      memoryTokenRef.current = null;
+      firebaseUserRef.current = null;
+      hadActiveSessionRef.current = false;
+      setUser(null);
+      void firebaseSignOut(auth).catch(() => undefined);
+
+      if (wasActive) {
+        setSessionExpired(true);
+        showToast({
+          id: 'session-expired',
+          variant: 'error',
+          title: 'Session expired',
+          message: err.message || 'Your session has expired. Please sign in again.',
+        });
+      }
+    });
+
+    return () => {
+      registerSessionExpiredHandler(null);
+    };
+  }, [showToast]);
+
   const refreshUser = useCallback(async () => {
     const token = await getBearerToken();
     if (!token) {
+      hadActiveSessionRef.current = false;
       setUser(null);
       return;
     }
     try {
       const data = await apiRequest<{ user: AppUser }>('/api/auth/me');
+      hadActiveSessionRef.current = true;
+      setSessionExpired(false);
       setUser(data.user);
     } catch {
       memoryTokenRef.current = null;
+      hadActiveSessionRef.current = false;
       setUser(null);
     }
   }, [getBearerToken]);
@@ -134,16 +162,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (fbUser && !memoryTokenRef.current) {
         try {
           const idToken = await fbUser.getIdToken();
-          const data = await apiRequest<{ user: AppUser }>('/api/auth/firebase-sync', {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${idToken}` },
-            body: JSON.stringify({}),
-          });
+          const data = await apiRequest<{ user: AppUser }>(
+            '/api/auth/firebase-sync',
+            {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${idToken}` },
+              body: JSON.stringify({}),
+            }
+          );
+          hadActiveSessionRef.current = true;
+          setSessionExpired(false);
           setUser(data.user);
         } catch {
+          hadActiveSessionRef.current = false;
           setUser(null);
         }
       } else if (!fbUser && !memoryTokenRef.current) {
+        hadActiveSessionRef.current = false;
         setUser(null);
       }
       setLoading(false);
@@ -153,6 +188,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const loginWithGoogle = useCallback(async (requestedRole?: string) => {
+    if (googleLoginInFlightRef.current) {
+      throw new ApiError({
+        status: 400,
+        code: 'VALIDATION_ERROR',
+        message: 'Google sign-in is already in progress.',
+      });
+    }
+
     googleLoginInFlightRef.current = true;
     try {
       const cred = await signInWithPopup(auth, googleAuthProvider);
@@ -164,10 +207,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         headers: { Authorization: `Bearer ${idToken}` },
         body: JSON.stringify({ role: requestedRole }),
       });
+      hadActiveSessionRef.current = true;
+      setSessionExpired(false);
       setUser(data.user);
       return data.user;
     } catch (err) {
-      throw mapFirebaseAuthError(err);
+      throw toApiError(err, 'Google Sign-In failed. Please try again.');
     } finally {
       googleLoginInFlightRef.current = false;
     }
@@ -182,6 +227,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     );
     memoryTokenRef.current = data.token;
+    hadActiveSessionRef.current = true;
+    setSessionExpired(false);
     setUser(data.user);
     return data.user;
   }, []);
@@ -190,6 +237,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async (payload: {
       email: string;
       password: string;
+      confirmPassword?: string;
       fullName: string;
       phone?: string;
       role: 'CUSTOMER' | 'DRIVER' | 'VEHICLE_OWNER';
@@ -205,6 +253,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
       );
       memoryTokenRef.current = data.token;
+      hadActiveSessionRef.current = true;
+      setSessionExpired(false);
       setUser(data.user);
       return data.user;
     },
@@ -214,6 +264,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(async () => {
     memoryTokenRef.current = null;
     firebaseUserRef.current = null;
+    hadActiveSessionRef.current = false;
+    setSessionExpired(false);
     setUser(null);
     await firebaseSignOut(auth).catch(() => undefined);
   }, []);
@@ -223,6 +275,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       value={{
         user,
         loading,
+        sessionExpired,
+        clearSessionExpired,
         loginWithGoogle,
         loginWithPassword,
         registerAccount,
