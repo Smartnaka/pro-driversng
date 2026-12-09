@@ -137,6 +137,7 @@ export function StatusText({ status }: { status: string }) {
       'AVAILABLE',
       'PAID',
       'ACCEPTED',
+      'SETTLED',
     ].includes(s)
   ) {
     return (
@@ -147,7 +148,15 @@ export function StatusText({ status }: { status: string }) {
     );
   }
   if (
-    ['AWAITING_PAYMENT', 'PENDING', 'IN_PROGRESS', 'BUSY', 'OPEN'].includes(s)
+    [
+      'AWAITING_PAYMENT',
+      'PENDING',
+      'IN_PROGRESS',
+      'BUSY',
+      'OPEN',
+      'REFUND_PENDING',
+      'PROCESSING',
+    ].includes(s)
   ) {
     return (
       <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800 whitespace-nowrap">

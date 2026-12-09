@@ -252,7 +252,9 @@ export function BookingPage() {
   }
 
   async function handleConfirmSandboxPayment() {
-    if (!paymentState?.reference) return;
+    if (!paymentState?.reference || paymentState.mode !== 'SANDBOX_UNCONFIGURED') {
+      return;
+    }
     setPaying(true);
     setSubmitError(null);
     try {

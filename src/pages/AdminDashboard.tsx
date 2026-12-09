@@ -116,7 +116,11 @@ export function AdminDashboard() {
         method: 'PATCH',
         body: JSON.stringify(payload),
       });
-      setMessage(`Booking #${bookingId} updated.`);
+      setMessage(
+        payload.status === 'REFUNDED'
+          ? `Paystack refund initiated for booking #${bookingId}.`
+          : `Booking #${bookingId} updated.`
+      );
       loadOverview();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Booking update failed.');

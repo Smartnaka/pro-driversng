@@ -50,8 +50,14 @@ import {
   checkAvailabilityConflicts,
   createNotification,
   createTransactionalBooking,
-  finalizePaidBookingIdempotent,
 } from './src/server/bookings.ts';
+import { PaymentLifecycleService } from './src/server/payment-lifecycle.ts';
+import { DrizzlePaymentRepository } from './src/server/payment-repository.ts';
+import {
+  getPaystackSecretKey,
+  isSandboxPaymentAllowed,
+  PaymentServiceError,
+} from './src/server/paystack.ts';
 import {
   calculateBookingPricing,
   getCommissionRatePct,
@@ -62,6 +68,8 @@ import {
 import { ensureSeeded } from './src/server/seed.ts';
 
 dotenv.config();
+
+const paymentLifecycle = new PaymentLifecycleService(new DrizzlePaymentRepository());
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -78,6 +86,17 @@ app.use(
     },
   })
 );
+
+app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction) => {
+  if (
+    err instanceof SyntaxError &&
+    'status' in err &&
+    (err as { status?: number }).status === 400
+  ) {
+    return res.status(400).json({ error: 'Malformed JSON request body.' });
+  }
+  return next(err);
+});
 
 // Lazily seed demo Nigerian marketplace data on first API request
 app.use('/api', async (_req, _res, next) => {
@@ -98,8 +117,9 @@ app.get('/api/health', (_req, res) => {
 app.get('/api/config', async (_req, res) => {
   const commissionRatePct = await getCommissionRatePct();
   res.json({
-    paystackConfigured: Boolean(process.env.PAYSTACK_SECRET_KEY),
+    paystackConfigured: Boolean(getPaystackSecretKey()),
     paystackPublicKey: process.env.PAYSTACK_PUBLIC_KEY || '',
+    sandboxModeEnabled: isSandboxPaymentAllowed(),
     mapsApiKeyConfigured: Boolean(process.env.VITE_GOOGLE_MAPS_API_KEY),
     commissionRatePct,
     currency: 'NGN',
@@ -1345,6 +1365,10 @@ app.get('/api/bookings/:id', requireAuth, async (req: AuthRequest, res) => {
 app.post('/api/bookings/:id/cancel', requireAuth, async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ error: 'Invalid booking ID.' });
+    }
+
     const [booking] = await db
       .select()
       .from(bookings)
@@ -1361,51 +1385,37 @@ app.post('/api/bookings/:id/cancel', requireAuth, async (req: AuthRequest, res) 
       });
     }
 
+    const refundResult = await paymentLifecycle.refundPaidBooking({
+      bookingId: booking.id,
+      actorUserId: req.authUser!.id,
+      reason: 'Cancelled by customer',
+    });
+
+    if (refundResult.refunded) {
+      return res.json({ booking: refundResult.booking });
+    }
+
     const updated = await db.transaction(async (tx) => {
-      const nextStatus = booking.status === 'CONFIRMED' ? 'REFUNDED' : 'CANCELLED';
       const [row] = await tx
         .update(bookings)
-        .set({ status: nextStatus, updatedAt: new Date() })
+        .set({ status: 'CANCELLED', updatedAt: new Date() })
         .where(eq(bookings.id, booking.id))
         .returning();
 
       await tx.insert(bookingStatusLogs).values({
         bookingId: booking.id,
         fromStatus: booking.status,
-        toStatus: nextStatus,
+        toStatus: 'CANCELLED',
         changedByUserId: req.authUser!.id,
-        note:
-          nextStatus === 'REFUNDED'
-            ? 'Cancelled by customer; refund initiated.'
-            : 'Cancelled by customer prior to payment.',
+        note: 'Cancelled by customer prior to payment.',
       });
-
-      if (nextStatus === 'REFUNDED') {
-        await tx
-          .update(payments)
-          .set({ status: 'REFUNDED' })
-          .where(eq(payments.bookingId, booking.id));
-
-        await tx.insert(transactions).values({
-          bookingId: booking.id,
-          userId: booking.customerId,
-          type: 'REFUND',
-          amountNgn: booking.totalAmountNgn,
-          status: 'RECORDED',
-          reference: `REF-${booking.bookingCode}`,
-          description: `Refund recorded for cancelled booking ${booking.bookingCode}`,
-        });
-      }
 
       await createNotification(
         {
           userId: booking.customerId,
           type: 'BOOKING',
           title: `Booking Cancelled (${booking.bookingCode})`,
-          message:
-            nextStatus === 'REFUNDED'
-              ? `Booking ${booking.bookingCode} was cancelled and a refund of ₦${booking.totalAmountNgn.toLocaleString('en-NG')} has been recorded.`
-              : `Booking ${booking.bookingCode} was cancelled prior to payment.`,
+          message: `Booking ${booking.bookingCode} was cancelled prior to payment.`,
           linkUrl: `/dashboard/bookings/${booking.id}`,
         },
         tx as unknown as typeof db
@@ -1457,6 +1467,9 @@ app.post('/api/bookings/:id/cancel', requireAuth, async (req: AuthRequest, res) 
 
     res.json({ booking: updated });
   } catch (err) {
+    if (err instanceof PaymentServiceError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
     console.error('Cancel booking error:', err);
     res.status(500).json({ error: 'Unable to cancel booking.' });
   }
@@ -1575,99 +1588,20 @@ app.post('/api/bookings/:id/review', requireAuth, async (req: AuthRequest, res) 
 app.post('/api/payments/initialize', requireAuth, async (req: AuthRequest, res) => {
   try {
     const bookingId = Number(req.body?.bookingId);
-    const [booking] = await db
-      .select()
-      .from(bookings)
-      .where(eq(bookings.id, bookingId))
-      .limit(1);
-
-    if (!booking || booking.customerId !== req.authUser!.id) {
-      return res.status(404).json({ error: 'Booking not found.' });
-    }
-
-    if (booking.status !== 'AWAITING_PAYMENT' && booking.status !== 'PENDING') {
-      return res
-        .status(400)
-        .json({ error: 'This booking is no longer awaiting payment.' });
-    }
-
-    const existingPaid = await db
-      .select({ id: payments.id })
-      .from(payments)
-      .where(and(eq(payments.bookingId, booking.id), eq(payments.status, 'PAID')))
-      .limit(1);
-
-    if (existingPaid.length > 0) {
-      return res
-        .status(409)
-        .json({ error: 'This booking has already been paid for.' });
-    }
-
-    const reference = `PSK_${booking.bookingCode}_${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-
-    await db.insert(payments).values({
-      bookingId: booking.id,
-      reference,
-      provider: 'PAYSTACK',
-      amountNgn: booking.totalAmountNgn,
-      currency: 'NGN',
-      status: 'PENDING',
-    });
-
-    const paystackKey = process.env.PAYSTACK_SECRET_KEY;
-    if (!paystackKey) {
-      return res.json({
-        mode: 'SANDBOX_UNCONFIGURED',
-        reference,
-        amountNgn: booking.totalAmountNgn,
-        message:
-          'PAYSTACK_SECRET_KEY is not configured in server environment. Use the test-mode simulation below or configure PAYSTACK_SECRET_KEY in Secrets to launch live Paystack test checkout.',
-      });
-    }
-
     const appUrl =
-      process.env.APP_URL ||
-      `${req.protocol}://${req.get('host')}`;
+      process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
 
-    const paystackRes = await fetch('https://api.paystack.co/transaction/initialize', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${paystackKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        email: booking.customerEmail,
-        amount: booking.totalAmountNgn * 100, // Kobo
-        reference,
-        currency: 'NGN',
-        callback_url: `${appUrl}/dashboard?verify_ref=${encodeURIComponent(reference)}`,
-        metadata: {
-          bookingId: booking.id,
-          bookingCode: booking.bookingCode,
-        },
-      }),
+    const result = await paymentLifecycle.initializePayment({
+      bookingId,
+      userId: req.authUser!.id,
+      appUrl,
     });
 
-    const data = (await paystackRes.json()) as {
-      status?: boolean;
-      message?: string;
-      data?: { authorization_url?: string; access_code?: string; reference?: string };
-    };
-
-    if (!paystackRes.ok || !data.status || !data.data?.authorization_url) {
-      return res.status(502).json({
-        error: data.message || 'Paystack initialization failed.',
-      });
-    }
-
-    res.json({
-      mode: 'PAYSTACK_LIVE_TEST',
-      reference,
-      authorizationUrl: data.data.authorization_url,
-      accessCode: data.data.access_code,
-      amountNgn: booking.totalAmountNgn,
-    });
+    res.json(result);
   } catch (err) {
+    if (err instanceof PaymentServiceError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
     console.error('Payment init error:', err);
     res.status(500).json({ error: 'Unable to initialize payment.' });
   }
@@ -1678,97 +1612,18 @@ app.post('/api/payments/verify', requireAuth, async (req: AuthRequest, res) => {
     const reference = String(req.body?.reference || '').trim();
     const sandboxConfirm = Boolean(req.body?.sandboxConfirm);
 
-    if (!reference) {
-      return res.status(400).json({ error: 'Payment reference is required.' });
-    }
-
-    const [payment] = await db
-      .select()
-      .from(payments)
-      .where(eq(payments.reference, reference))
-      .limit(1);
-
-    if (!payment) {
-      return res.status(404).json({ error: 'Payment reference not found.' });
-    }
-
-    const [booking] = await db
-      .select()
-      .from(bookings)
-      .where(eq(bookings.id, payment.bookingId))
-      .limit(1);
-
-    if (!booking || (booking.customerId !== req.authUser!.id && req.authUser!.role !== 'ADMIN')) {
-      return res.status(403).json({ error: 'Unauthorized payment verification.' });
-    }
-
-    const paystackKey = process.env.PAYSTACK_SECRET_KEY;
-
-    if (!paystackKey) {
-      if (!sandboxConfirm) {
-        return res.status(400).json({
-          error: 'PAYSTACK_SECRET_KEY is not configured for live verification.',
-        });
-      }
-      const finalized = await finalizePaidBookingIdempotent({
-        reference,
-        channel: 'paystack_test_sandbox',
-        providerPayload: {
-          mode: 'local_test_sandbox',
-          verifiedAt: new Date().toISOString(),
-        },
-        actorUserId: req.authUser!.id,
-      });
-      return res.json(finalized);
-    }
-
-    const verifyRes = await fetch(
-      `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
-      {
-        headers: {
-          Authorization: `Bearer ${paystackKey}`,
-        },
-      }
-    );
-
-    const payload = (await verifyRes.json()) as {
-      status?: boolean;
-      data?: { status?: string; amount?: number; channel?: string; currency?: string };
-    };
-
-    if (
-      !verifyRes.ok ||
-      !payload.status ||
-      payload.data?.status !== 'success' ||
-      Number(payload.data?.amount) < payment.amountNgn * 100
-    ) {
-      await db
-        .update(payments)
-        .set({ status: 'FAILED' })
-        .where(eq(payments.id, payment.id));
-
-      await createNotification({
-        userId: booking.customerId,
-        type: 'PAYMENT',
-        title: `Payment Failed (${booking.bookingCode})`,
-        message: `Verification failed for reference ${reference}. Please retry checkout from your booking details.`,
-        linkUrl: `/dashboard/bookings/${booking.id}`,
-      });
-
-      return res.status(400).json({
-        error: 'Paystack transaction has not succeeded or amount mismatch.',
-      });
-    }
-
-    const finalized = await finalizePaidBookingIdempotent({
+    const finalized = await paymentLifecycle.verifyPayment({
       reference,
-      channel: payload.data.channel || 'paystack',
-      providerPayload: payload.data,
-      actorUserId: req.authUser!.id,
+      sandboxConfirm,
+      userId: req.authUser!.id,
+      userRole: req.authUser!.role,
     });
 
     res.json(finalized);
   } catch (err) {
+    if (err instanceof PaymentServiceError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
     console.error('Payment verify error:', err);
     res.status(500).json({ error: 'Unable to verify payment.' });
   }
@@ -1776,44 +1631,17 @@ app.post('/api/payments/verify', requireAuth, async (req: AuthRequest, res) => {
 
 app.post('/api/payments/webhook/paystack', async (req, res) => {
   try {
-    const paystackKey = process.env.PAYSTACK_SECRET_KEY;
-    if (!paystackKey) {
-      return res.status(503).json({ error: 'Paystack secret key not configured.' });
-    }
-
-    const signature = req.headers['x-paystack-signature'];
     const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
-
-    if (typeof signature !== 'string' || !rawBody) {
-      return res.status(401).json({ error: 'Missing webhook signature.' });
-    }
-
-    const computed = crypto
-      .createHmac('sha512', paystackKey)
-      .update(rawBody)
-      .digest('hex');
-
-    const sigBuf = Buffer.from(signature);
-    const compBuf = Buffer.from(computed);
-    if (sigBuf.length !== compBuf.length || !crypto.timingSafeEqual(sigBuf, compBuf)) {
-      return res.status(401).json({ error: 'Invalid Paystack signature.' });
-    }
-
-    const event = req.body as {
-      event?: string;
-      data?: { reference?: string; channel?: string; amount?: number };
-    };
-
-    if (event.event === 'charge.success' && event.data?.reference) {
-      await finalizePaidBookingIdempotent({
-        reference: event.data.reference,
-        channel: event.data.channel || 'paystack_webhook',
-        providerPayload: event.data,
-      });
-    }
-
-    res.status(200).json({ received: true });
+    const outcome = await paymentLifecycle.handleWebhook({
+      rawBody,
+      signatureHeader: req.headers['x-paystack-signature'],
+      parsedBody: req.body,
+    });
+    res.status(outcome.status).json(outcome.body);
   } catch (err) {
+    if (err instanceof PaymentServiceError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
     console.error('Paystack webhook error:', err);
     res.status(500).json({ error: 'Webhook processing error.' });
   }
@@ -2326,6 +2154,18 @@ app.post(
         }
       }
 
+      if (decision === 'REJECTED') {
+        const refundResult = await paymentLifecycle.refundPaidBooking({
+          bookingId: booking.id,
+          actorUserId: req.authUser!.id,
+          reason: `Driver ${profile.fullName} rejected booking assignment`,
+          overrides: { driverDecision: 'REJECTED' },
+        });
+        if (refundResult.refunded) {
+          return res.json({ booking: refundResult.booking });
+        }
+      }
+
       const nextStatus =
         decision === 'REJECTED' ? 'CANCELLED' : booking.status;
 
@@ -2370,6 +2210,9 @@ app.post(
 
       res.json({ booking: updated });
     } catch (err) {
+      if (err instanceof PaymentServiceError) {
+        return res.status(err.statusCode).json({ error: err.message, code: err.code });
+      }
       console.error('Driver decision error:', err);
       res.status(500).json({ error: 'Unable to update booking decision.' });
     }
@@ -3154,6 +2997,18 @@ app.post(
         }
       }
 
+      if (decision === 'REJECTED') {
+        const refundResult = await paymentLifecycle.refundPaidBooking({
+          bookingId: booking.id,
+          actorUserId: req.authUser!.id,
+          reason: `Vehicle owner rejected rental for ${vehicle.year} ${vehicle.make} ${vehicle.model}`,
+          overrides: { ownerDecision: 'REJECTED' },
+        });
+        if (refundResult.refunded) {
+          return res.json({ booking: refundResult.booking });
+        }
+      }
+
       const nextStatus = decision === 'REJECTED' ? 'CANCELLED' : booking.status;
 
       const updated = await db.transaction(async (tx) => {
@@ -3197,6 +3052,9 @@ app.post(
 
       res.json({ booking: updated });
     } catch (err) {
+      if (err instanceof PaymentServiceError) {
+        return res.status(err.statusCode).json({ error: err.message, code: err.code });
+      }
       console.error('Owner booking decision error:', err);
       res.status(500).json({ error: 'Unable to update rental decision.' });
     }
@@ -3426,6 +3284,30 @@ app.patch(
       const nextStatus = status || existing.status;
       const nextDispute = disputeStatus || existing.disputeStatus;
 
+      if (nextStatus === 'REFUNDED' && existing.status !== 'REFUNDED') {
+        const refundResult = await paymentLifecycle.refundPaidBooking({
+          bookingId: existing.id,
+          actorUserId: req.authUser!.id,
+          reason:
+            typeof note === 'string' && note.trim()
+              ? note.trim()
+              : 'Admin initiated refund',
+          overrides:
+            disputeStatus && disputeStatus !== existing.disputeStatus
+              ? { disputeStatus: String(disputeStatus) }
+              : undefined,
+        });
+
+        if (!refundResult.refunded) {
+          return res.status(400).json({
+            error:
+              'Booking has no paid transaction to refund. Mark as CANCELLED instead.',
+          });
+        }
+
+        return res.json({ booking: refundResult.booking });
+      }
+
       const [updated] = await db.transaction(async (tx) => {
         const rows = await tx
           .update(bookings)
@@ -3452,8 +3334,50 @@ app.patch(
 
       res.json({ booking: updated });
     } catch (err) {
+      if (err instanceof PaymentServiceError) {
+        return res.status(err.statusCode).json({ error: err.message, code: err.code });
+      }
       console.error('Admin booking update error:', err);
       res.status(500).json({ error: 'Unable to update booking.' });
+    }
+  }
+);
+
+app.post(
+  '/api/admin/bookings/:id/refund',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res) => {
+    try {
+      const bookingId = Number(req.params.id);
+      const { reason, resolveDispute } = req.body ?? {};
+
+      const refundResult = await paymentLifecycle.refundPaidBooking({
+        bookingId,
+        actorUserId: req.authUser!.id,
+        reason:
+          typeof reason === 'string' && reason.trim()
+            ? reason.trim()
+            : 'Admin refund',
+        overrides: resolveDispute ? { disputeStatus: 'RESOLVED' } : undefined,
+      });
+
+      if (!refundResult.refunded) {
+        return res.status(400).json({
+          error: 'No verified paid transaction exists for this booking.',
+        });
+      }
+
+      res.json({
+        booking: refundResult.booking,
+        alreadyRefunded: Boolean(refundResult.alreadyRefunded),
+      });
+    } catch (err) {
+      if (err instanceof PaymentServiceError) {
+        return res.status(err.statusCode).json({ error: err.message, code: err.code });
+      }
+      console.error('Admin refund error:', err);
+      res.status(500).json({ error: 'Unable to execute Paystack refund.' });
     }
   }
 );

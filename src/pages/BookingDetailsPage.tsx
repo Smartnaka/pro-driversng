@@ -139,6 +139,10 @@ export function BookingDetailsPage() {
         return;
       }
 
+      if (init.mode !== 'SANDBOX_UNCONFIGURED') {
+        throw new Error('Paystack did not return a checkout URL.');
+      }
+
       await apiRequest('/api/payments/verify', {
         method: 'POST',
         body: JSON.stringify({ reference: init.reference, sandboxConfirm: true }),
@@ -157,11 +161,18 @@ export function BookingDetailsPage() {
     setBusyAction(true);
     setError(null);
     try {
-      await apiRequest(`/api/bookings/${detail.booking.id}/cancel`, {
-        method: 'POST',
-      });
+      const res = await apiRequest<{ booking: BookingRecord }>(
+        `/api/bookings/${detail.booking.id}/cancel`,
+        {
+          method: 'POST',
+        }
+      );
       setConfirmCancel(false);
-      setBanner('Booking has been cancelled.');
+      setBanner(
+        res.booking.status === 'REFUNDED'
+          ? 'Booking cancelled and Paystack refund initiated.'
+          : 'Booking has been cancelled.'
+      );
       await loadDetail();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to cancel booking.');
