@@ -5,10 +5,74 @@ import { db } from '../db/index.ts';
 import { users } from '../db/schema.ts';
 import { adminAuth } from '../lib/firebase-admin.ts';
 
-const SESSION_SECRET =
-  process.env.AUTH_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const EPHEMERAL_DEV_SECRET = crypto.randomBytes(32).toString('hex');
 
-const ADMIN_EMAIL = 'adeotiisrael2022@gmail.com';
+export const MIN_PRODUCTION_SESSION_SECRET_LENGTH = 32;
+
+export function getSessionSecret(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.AUTH_SESSION_SECRET?.trim() || '';
+  if (env.NODE_ENV === 'production') {
+    if (configured.length < MIN_PRODUCTION_SESSION_SECRET_LENGTH) {
+      throw new Error(
+        `AUTH_SESSION_SECRET must be set to at least ${MIN_PRODUCTION_SESSION_SECRET_LENGTH} characters in production.`
+      );
+    }
+    return configured;
+  }
+  return configured || EPHEMERAL_DEV_SECRET;
+}
+
+export function validateProductionAuthConfig(
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  getSessionSecret(env);
+}
+
+export function parseAdminEmails(
+  rawValue: string | undefined = process.env.ADMIN_EMAILS
+): Set<string> {
+  if (!rawValue || typeof rawValue !== 'string') {
+    return new Set();
+  }
+  return new Set(
+    rawValue
+      .split(',')
+      .map((entry) => entry.trim().toLowerCase())
+      .filter((entry) => entry.length > 3 && entry.includes('@'))
+  );
+}
+
+export function isConfiguredAdminEmail(
+  email: string,
+  rawAdminEmails: string | undefined = process.env.ADMIN_EMAILS
+): boolean {
+  const normalized = email.trim().toLowerCase();
+  return parseAdminEmails(rawAdminEmails).has(normalized);
+}
+
+export function verifyAdminBootstrapToken(
+  providedToken: unknown,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  const configured = env.ADMIN_BOOTSTRAP_TOKEN?.trim() || '';
+  if (configured.length < 24 || typeof providedToken !== 'string') {
+    return false;
+  }
+  const provided = providedToken.trim();
+  if (!provided) return false;
+
+  const expectedDigest = crypto.createHash('sha256').update(configured).digest();
+  const actualDigest = crypto.createHash('sha256').update(provided).digest();
+  return crypto.timingSafeEqual(expectedDigest, actualDigest);
+}
+
+export class EmailVerificationRequiredError extends Error {
+  readonly statusCode = 403;
+  constructor(message = 'A verified email address is required for this sign-in method.') {
+    super(message);
+    this.name = 'EmailVerificationRequiredError';
+  }
+}
 
 export interface NotificationPrefs {
   bookingAlerts: boolean;
@@ -63,12 +127,15 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(actualBuf, expectedBuf);
 }
 
-export function signSessionToken(user: {
-  id: number;
-  uid: string;
-  email: string;
-  role: string;
-}): string {
+export function signSessionToken(
+  user: {
+    id: number;
+    uid: string;
+    email: string;
+    role: string;
+  },
+  secret: string = getSessionSecret()
+): string {
   const payload = {
     sub: user.id,
     uid: user.uid,
@@ -78,13 +145,16 @@ export function signSessionToken(user: {
   };
   const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const signature = crypto
-    .createHmac('sha256', SESSION_SECRET)
+    .createHmac('sha256', secret)
     .update(encoded)
     .digest('base64url');
   return `pd.${encoded}.${signature}`;
 }
 
-function verifySessionToken(token: string): {
+export function verifySessionToken(
+  token: string,
+  secret: string = getSessionSecret()
+): {
   sub: number;
   uid: string;
   email: string;
@@ -95,7 +165,7 @@ function verifySessionToken(token: string): {
   if (parts.length !== 3) return null;
   const [, encoded, signature] = parts;
   const expectedSig = crypto
-    .createHmac('sha256', SESSION_SECRET)
+    .createHmac('sha256', secret)
     .update(encoded)
     .digest('base64url');
   const sigBuf = Buffer.from(signature);
@@ -114,15 +184,68 @@ function verifySessionToken(token: string): {
   }
 }
 
+export function resolveRoleAssignment(params: {
+  email: string;
+  emailVerified: boolean;
+  existingRole?: string | null;
+  requestedRole?: string;
+  adminEmailsEnv?: string;
+}): 'CUSTOMER' | 'DRIVER' | 'VEHICLE_OWNER' | 'ADMIN' {
+  const allowlistedAdmin =
+    params.emailVerified &&
+    isConfiguredAdminEmail(params.email, params.adminEmailsEnv);
+
+  if (allowlistedAdmin) {
+    return 'ADMIN';
+  }
+
+  if (params.existingRole) {
+    return params.existingRole as 'CUSTOMER' | 'DRIVER' | 'VEHICLE_OWNER' | 'ADMIN';
+  }
+
+  const allowedSelfRoles = ['CUSTOMER', 'DRIVER', 'VEHICLE_OWNER'];
+  if (params.requestedRole && allowedSelfRoles.includes(params.requestedRole)) {
+    return params.requestedRole as 'CUSTOMER' | 'DRIVER' | 'VEHICLE_OWNER';
+  }
+
+  return 'CUSTOMER';
+}
+
 export async function getOrCreateFirebaseUser(params: {
   uid: string;
   email: string;
+  emailVerified?: boolean;
   fullName?: string;
   avatarUrl?: string;
   requestedRole?: string;
 }): Promise<AuthUser> {
   const normalizedEmail = params.email.trim().toLowerCase();
-  const isDefaultAdmin = normalizedEmail === ADMIN_EMAIL;
+  const emailVerified = Boolean(params.emailVerified);
+
+  const existingByUid = await db
+    .select()
+    .from(users)
+    .where(eq(users.uid, params.uid))
+    .limit(1);
+
+  if (existingByUid.length > 0) {
+    const existing = existingByUid[0];
+    const nextRole = resolveRoleAssignment({
+      email: normalizedEmail,
+      emailVerified,
+      existingRole: existing.role,
+    });
+    const [updated] = await db
+      .update(users)
+      .set({
+        avatarUrl: params.avatarUrl ?? existing.avatarUrl,
+        role: nextRole,
+      })
+      .where(eq(users.id, existing.id))
+      .returning();
+
+    return toAuthUser(updated);
+  }
 
   const existingByEmail = await db
     .select()
@@ -131,13 +254,24 @@ export async function getOrCreateFirebaseUser(params: {
     .limit(1);
 
   if (existingByEmail.length > 0) {
+    if (!emailVerified) {
+      throw new EmailVerificationRequiredError(
+        'Verify your email address before linking your Google account.'
+      );
+    }
+
     const existing = existingByEmail[0];
+    const nextRole = resolveRoleAssignment({
+      email: normalizedEmail,
+      emailVerified,
+      existingRole: existing.role,
+    });
     const [updated] = await db
       .update(users)
       .set({
         uid: params.uid,
         avatarUrl: params.avatarUrl ?? existing.avatarUrl,
-        role: isDefaultAdmin ? 'ADMIN' : existing.role,
+        role: nextRole,
       })
       .where(eq(users.id, existing.id))
       .returning();
@@ -145,12 +279,11 @@ export async function getOrCreateFirebaseUser(params: {
     return toAuthUser(updated);
   }
 
-  const allowedSelfRoles = ['CUSTOMER', 'DRIVER', 'VEHICLE_OWNER'];
-  const assignedRole = isDefaultAdmin
-    ? 'ADMIN'
-    : allowedSelfRoles.includes(params.requestedRole || '')
-      ? (params.requestedRole as string)
-      : 'CUSTOMER';
+  const assignedRole = resolveRoleAssignment({
+    email: normalizedEmail,
+    emailVerified,
+    requestedRole: params.requestedRole,
+  });
 
   const [created] = await db
     .insert(users)
@@ -225,6 +358,7 @@ export async function resolveAuthUserFromHeader(
     const user = await getOrCreateFirebaseUser({
       uid: decodedToken.uid,
       email,
+      emailVerified: Boolean(decodedToken.email_verified),
       fullName: decodedToken.name || email.split('@')[0],
       avatarUrl: decodedToken.picture,
     });

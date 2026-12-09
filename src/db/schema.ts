@@ -95,7 +95,7 @@ export const vehicleOwners = pgTable('vehicle_owners', {
   companyName: text('company_name').notNull(),
   location: text('location').notNull(),
   contactPhone: text('contact_phone').notNull(),
-  verificationStatus: text('verification_status').notNull().default('VERIFIED'),
+  verificationStatus: text('verification_status').notNull().default('PENDING'), // PENDING | VERIFIED | REJECTED
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 

@@ -10,6 +10,7 @@ import {
   LayoutDashboard,
   Plus,
   Settings,
+  ShieldAlert,
   Trash2,
   Upload,
   X,
@@ -146,6 +147,11 @@ export function OwnerDashboard() {
   const [blockEnd, setBlockEnd] = useState('');
   const [blockReason, setBlockReason] = useState('Scheduled Maintenance');
 
+  // Fleet Profile Settings State
+  const [companyName, setCompanyName] = useState('');
+  const [ownerLocation, setOwnerLocation] = useState(LAGOS_LOCATIONS[0]);
+  const [contactPhone, setContactPhone] = useState('');
+
   const loadOwner = useCallback(async () => {
     setLoading(true);
     try {
@@ -164,6 +170,9 @@ export function OwnerDashboard() {
         earningsLedger: OwnerLedgerItem[];
       }>('/api/owner/me');
       setOwner(res.owner);
+      setCompanyName(res.owner.companyName || '');
+      setOwnerLocation(res.owner.location || LAGOS_LOCATIONS[0]);
+      setContactPhone(res.owner.contactPhone || '');
       setVehicles(res.vehicles);
       setBookings(res.bookings);
       setCompletedEarningsNgn(res.completedEarningsNgn || 0);
@@ -377,6 +386,28 @@ export function OwnerDashboard() {
     }
   }
 
+  async function handleSaveFleetProfile(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setMessage(null);
+    try {
+      await apiRequest('/api/owner/profile', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          companyName: companyName.trim(),
+          location: ownerLocation,
+          contactPhone: contactPhone.trim(),
+        }),
+      });
+      setMessage('Fleet partner profile updated.');
+      loadOwner();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to update fleet profile.'
+      );
+    }
+  }
+
   async function handleDecision(bookingId: number, decision: 'ACCEPTED' | 'REJECTED') {
     setError(null);
     setMessage(null);
@@ -480,6 +511,34 @@ export function OwnerDashboard() {
         <div className="h-64 animate-pulse rounded-2xl border border-slate-200 bg-white" />
       ) : tab === 'OVERVIEW' ? (
         <div className="space-y-6">
+          {owner?.verificationStatus !== 'VERIFIED' ? (
+            <Card className="border-amber-200 bg-amber-50/70 p-5">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="font-display text-sm font-semibold text-[#111315]">
+                        Fleet Verification Status:
+                      </p>
+                      <StatusText status={owner?.verificationStatus || 'PENDING'} />
+                    </div>
+                    <p className="mt-1 text-xs text-slate-700">
+                      Only verified fleet partners appear in public vehicle search, receive vehicle approvals, and accept rental bookings. Ensure your fleet company details are up to date for operations review.
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setTab('SETTINGS')}
+                >
+                  Fleet Details
+                </Button>
+              </div>
+            </Card>
+          ) : null}
+
           <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
             <Card className="p-5">
               <p className="text-xs font-medium text-slate-500">Total Vehicles</p>
@@ -1512,7 +1571,65 @@ export function OwnerDashboard() {
           )}
         </div>
       ) : (
-        <AccountSettingsPanel />
+        <div className="space-y-6">
+          <Card className="p-6">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-lg font-semibold text-[#111315]">
+                  Fleet Partner Profile
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  Keep your company name, primary Lagos hub, and dispatch phone current for fleet verification.
+                </p>
+              </div>
+              <StatusText status={owner?.verificationStatus || 'PENDING'} />
+            </div>
+            <form onSubmit={handleSaveFleetProfile} className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                  Fleet / Company Name
+                </label>
+                <Input
+                  value={companyName}
+                  onChange={(e) => setCompanyName(e.target.value)}
+                  required
+                />
+              </div>
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                  Primary Hub
+                </label>
+                <Select
+                  value={ownerLocation}
+                  onChange={(e) => setOwnerLocation(e.target.value)}
+                >
+                  {LAGOS_LOCATIONS.map((loc) => (
+                    <option key={loc} value={loc}>
+                      {loc}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-slate-700">
+                  Dispatch Phone
+                </label>
+                <Input
+                  value={contactPhone}
+                  onChange={(e) => setContactPhone(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <Button type="submit" size="sm" variant="primary">
+                  Save Fleet Details
+                </Button>
+              </div>
+            </form>
+          </Card>
+
+          <AccountSettingsPanel />
+        </div>
       )}
     </DashboardShell>
   );

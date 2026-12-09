@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
@@ -43,6 +44,8 @@ import {
   requireRole,
   signSessionToken,
   toAuthUser,
+  validateProductionAuthConfig,
+  verifyAdminBootstrapToken,
   verifyPassword,
   type AuthRequest,
 } from './src/server/auth.ts';
@@ -51,6 +54,18 @@ import {
   createNotification,
   createTransactionalBooking,
 } from './src/server/bookings.ts';
+import {
+  canAccessDriverDocument,
+  normalizeStoredDocumentDataUrl,
+  parseAndValidateDocumentDataUrl,
+  sanitizeDriverDocumentRecord,
+} from './src/server/identity-docs.ts';
+import { EnvMailTransport } from './src/server/mailer.ts';
+import {
+  PasswordResetService,
+  RateLimitError,
+  ResetValidationError,
+} from './src/server/password-reset.ts';
 import { PaymentLifecycleService } from './src/server/payment-lifecycle.ts';
 import { DrizzlePaymentRepository } from './src/server/payment-repository.ts';
 import {
@@ -71,10 +86,87 @@ dotenv.config();
 
 const paymentLifecycle = new PaymentLifecycleService(new DrizzlePaymentRepository());
 
+const passwordResetService = new PasswordResetService({
+  repo: {
+    async findUserByEmail(email: string) {
+      const [row] = await db
+        .select({
+          id: users.id,
+          email: users.email,
+          fullName: users.fullName,
+          isActive: users.isActive,
+        })
+        .from(users)
+        .where(eq(users.email, email))
+        .limit(1);
+      return row ?? null;
+    },
+    async invalidateUnusedTokensForUser(userId: number) {
+      await db
+        .update(passwordResetTokens)
+        .set({ usedAt: new Date() })
+        .where(
+          and(
+            eq(passwordResetTokens.userId, userId),
+            sql`${passwordResetTokens.usedAt} IS NULL`
+          )
+        );
+    },
+    async insertResetToken({ userId, tokenHash, expiresAt }) {
+      const [inserted] = await db
+        .insert(passwordResetTokens)
+        .values({ userId, tokenHash, expiresAt })
+        .returning();
+      return inserted;
+    },
+    async findLatestTokenForUser(userId: number, tokenHash: string) {
+      const [row] = await db
+        .select()
+        .from(passwordResetTokens)
+        .where(
+          and(
+            eq(passwordResetTokens.userId, userId),
+            eq(passwordResetTokens.tokenHash, tokenHash)
+          )
+        )
+        .orderBy(desc(passwordResetTokens.createdAt))
+        .limit(1);
+      return row ?? null;
+    },
+    async consumeTokenAndUpdatePassword({ userId, tokenId, passwordHash }) {
+      await db.transaction(async (tx) => {
+        await tx
+          .update(users)
+          .set({ passwordHash })
+          .where(eq(users.id, userId));
+        await tx
+          .update(passwordResetTokens)
+          .set({ usedAt: new Date() })
+          .where(eq(passwordResetTokens.userId, userId));
+        await tx
+          .update(passwordResetTokens)
+          .set({ usedAt: new Date() })
+          .where(eq(passwordResetTokens.id, tokenId));
+      });
+    },
+  },
+  mailer: new EnvMailTransport(),
+  hashPasswordFn: hashPassword,
+});
+
+function getClientIp(req: Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT || 3000);
 
 // Capture rawBody for Paystack HMAC-SHA512 webhook signature verification
@@ -212,7 +304,7 @@ app.post('/api/auth/register', async (req, res) => {
               : `${user.fullName} Fleet`,
           location: String(location || 'Lagos'),
           contactPhone: typeof phone === 'string' && phone.trim() ? phone.trim() : '+234 800 000 0000',
-          verificationStatus: 'VERIFIED',
+          verificationStatus: 'PENDING',
         });
       }
 
@@ -225,7 +317,7 @@ app.post('/api/auth/register', async (req, res) => {
             targetRole === 'DRIVER'
               ? 'Complete your driver profile and submit verification credentials to start receiving bookings.'
               : targetRole === 'VEHICLE_OWNER'
-                ? 'Complete your fleet onboarding and list your first vehicle for approval.'
+                ? 'Complete your fleet verification and submit vehicles for admin approval.'
                 : 'Complete your rider preferences to streamline future bookings.',
           linkUrl: '/onboarding',
         },
@@ -347,6 +439,7 @@ app.post('/api/auth/firebase-sync', requireAuth, async (req: AuthRequest, res) =
             companyName: `${authUser.fullName} Fleet`,
             location: 'Lagos',
             contactPhone: authUser.phone || '+234 800 000 0000',
+            verificationStatus: 'PENDING',
           });
         });
         authUser.role = 'VEHICLE_OWNER';
@@ -360,49 +453,52 @@ app.post('/api/auth/firebase-sync', requireAuth, async (req: AuthRequest, res) =
   }
 });
 
-app.post('/api/auth/password-reset/request', async (req, res) => {
+app.post('/api/auth/admin-bootstrap', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const { email } = req.body ?? {};
-    if (!email || typeof email !== 'string') {
-      return res.status(400).json({ error: 'Email is required.' });
-    }
-
-    const normalizedEmail = email.trim().toLowerCase();
-    const [user] = await db
-      .select()
-      .from(users)
-      .where(eq(users.email, normalizedEmail))
-      .limit(1);
-
-    // Always return generic confirmation so account existence is not leaked
-    if (!user) {
-      return res.json({
-        message:
-          'If an account exists for that email, a password reset code has been generated.',
+    const providedToken = req.body?.bootstrapToken ?? req.headers['x-admin-bootstrap-token'];
+    if (!verifyAdminBootstrapToken(providedToken)) {
+      return res.status(403).json({
+        error: 'Valid administrator bootstrap token is required.',
       });
     }
 
-    const rawToken = crypto.randomBytes(4).toString('hex').toUpperCase();
-    const tokenHash = crypto
-      .createHash('sha256')
-      .update(rawToken)
-      .digest('hex');
+    const [updated] = await db
+      .update(users)
+      .set({ role: 'ADMIN' })
+      .where(eq(users.id, req.authUser!.id))
+      .returning();
 
-    await db.insert(passwordResetTokens).values({
-      userId: user.id,
-      tokenHash,
-      expiresAt: new Date(Date.now() + 30 * 60 * 1000),
+    const authUser = toAuthUser(updated);
+    const token = signSessionToken({
+      id: authUser.id,
+      uid: authUser.uid,
+      email: authUser.email,
+      role: authUser.role,
     });
 
-    res.json({
-      message:
-        'Password reset instructions generated. Configure an SMTP email provider in production to deliver reset codes automatically.',
-      // Preview notice only when SMTP is not configured; never returned for admin accounts
-      previewResetAvailable: user.role !== 'ADMIN' && !process.env.SMTP_HOST,
-      previewCode:
-        user.role !== 'ADMIN' && !process.env.SMTP_HOST ? rawToken : undefined,
-    });
+    res.json({ token, user: authUser });
   } catch (err) {
+    console.error('Admin bootstrap error:', err);
+    res.status(500).json({ error: 'Unable to complete admin provisioning.' });
+  }
+});
+
+app.post('/api/auth/password-reset/request', async (req, res) => {
+  try {
+    const { email } = req.body ?? {};
+    const result = await passwordResetService.requestReset({
+      email: typeof email === 'string' ? email : '',
+      clientIp: getClientIp(req),
+    });
+    res.json(result);
+  } catch (err) {
+    if (err instanceof RateLimitError) {
+      res.setHeader('Retry-After', String(err.retryAfterSeconds));
+      return res.status(429).json({ error: err.message });
+    }
+    if (err instanceof ResetValidationError) {
+      return res.status(err.statusCode).json({ error: err.message });
+    }
     console.error('Password reset request error:', err);
     res.status(500).json({ error: 'Unable to process reset request.' });
   }
@@ -411,67 +507,21 @@ app.post('/api/auth/password-reset/request', async (req, res) => {
 app.post('/api/auth/password-reset/confirm', async (req, res) => {
   try {
     const { email, code, newPassword } = req.body ?? {};
-    if (
-      !email ||
-      !code ||
-      !newPassword ||
-      typeof newPassword !== 'string' ||
-      newPassword.length < 8
-    ) {
-      return res.status(400).json({
-        error: 'Email, reset code, and a new password (8+ chars) are required.',
-      });
-    }
-
-    const normalizedEmail = String(email).trim().toLowerCase();
-    const [user] = await db
-      .select()
-      .from(users)
-      .where(eq(users.email, normalizedEmail))
-      .limit(1);
-
-    if (!user) {
-      return res.status(400).json({ error: 'Invalid or expired reset code.' });
-    }
-
-    const tokenHash = crypto
-      .createHash('sha256')
-      .update(String(code).trim().toUpperCase())
-      .digest('hex');
-
-    const [tokenRow] = await db
-      .select()
-      .from(passwordResetTokens)
-      .where(
-        and(
-          eq(passwordResetTokens.userId, user.id),
-          eq(passwordResetTokens.tokenHash, tokenHash)
-        )
-      )
-      .orderBy(desc(passwordResetTokens.createdAt))
-      .limit(1);
-
-    if (
-      !tokenRow ||
-      tokenRow.usedAt !== null ||
-      tokenRow.expiresAt.getTime() < Date.now()
-    ) {
-      return res.status(400).json({ error: 'Invalid or expired reset code.' });
-    }
-
-    await db.transaction(async (tx) => {
-      await tx
-        .update(users)
-        .set({ passwordHash: hashPassword(newPassword) })
-        .where(eq(users.id, user.id));
-      await tx
-        .update(passwordResetTokens)
-        .set({ usedAt: new Date() })
-        .where(eq(passwordResetTokens.id, tokenRow.id));
+    const result = await passwordResetService.confirmReset({
+      email: typeof email === 'string' ? email : '',
+      code: typeof code === 'string' ? code : '',
+      newPassword: typeof newPassword === 'string' ? newPassword : '',
+      clientIp: getClientIp(req),
     });
-
-    res.json({ message: 'Password has been updated. You can now sign in.' });
+    res.json(result);
   } catch (err) {
+    if (err instanceof RateLimitError) {
+      res.setHeader('Retry-After', String(err.retryAfterSeconds));
+      return res.status(429).json({ error: err.message });
+    }
+    if (err instanceof ResetValidationError) {
+      return res.status(err.statusCode).json({ error: err.message });
+    }
     console.error('Password reset confirm error:', err);
     res.status(500).json({ error: 'Unable to reset password.' });
   }
@@ -922,7 +972,10 @@ app.get('/api/cars', async (req, res) => {
     const maxPrice = Number(req.query.maxPrice || 0);
     const rentalOption = String(req.query.rentalOption || '').trim();
 
-    const conditions = [eq(vehicles.approvalStatus, 'APPROVED')];
+    const conditions = [
+      eq(vehicles.approvalStatus, 'APPROVED'),
+      eq(vehicleOwners.verificationStatus, 'VERIFIED'),
+    ];
 
     if (q) {
       conditions.push(
@@ -988,13 +1041,18 @@ app.get('/api/cars/:id', async (req, res) => {
         vehicle: vehicles,
         ownerCompany: vehicleOwners.companyName,
         ownerLocation: vehicleOwners.location,
+        ownerVerificationStatus: vehicleOwners.verificationStatus,
       })
       .from(vehicles)
       .innerJoin(vehicleOwners, eq(vehicles.ownerId, vehicleOwners.id))
       .where(eq(vehicles.id, id))
       .limit(1);
 
-    if (rows.length === 0 || rows[0].vehicle.approvalStatus !== 'APPROVED') {
+    if (
+      rows.length === 0 ||
+      rows[0].vehicle.approvalStatus !== 'APPROVED' ||
+      rows[0].ownerVerificationStatus !== 'VERIFIED'
+    ) {
       return res.status(404).json({ error: 'Vehicle listing not found.' });
     }
 
@@ -1810,7 +1868,7 @@ app.get(
           ...profile,
           phone: req.authUser!.phone,
         },
-        documents: docs,
+        documents: docs.map(sanitizeDriverDocumentRecord),
         bookings: driverBookings,
         availabilityBlocks: blocks,
         earningsNgn: completedEarningsNgn,
@@ -1977,16 +2035,12 @@ app.post(
       }
 
       let safeFileUrl: string | null = null;
-      if (fileUrl) {
-        if (
-          typeof fileUrl === 'string' &&
-          (isSafeImageInput(fileUrl) ||
-            /^data:application\/pdf;base64,[A-Za-z0-9+/=]+$/i.test(fileUrl))
-        ) {
-          safeFileUrl = fileUrl.trim();
-        } else {
+      if (fileUrl !== undefined && fileUrl !== null && fileUrl !== '') {
+        safeFileUrl = normalizeStoredDocumentDataUrl(fileUrl);
+        if (!safeFileUrl) {
           return res.status(400).json({
-            error: 'Document file must be an HTTPS URL or PNG/JPEG/WEBP/PDF file under 650KB.',
+            error:
+              'Document scan must be a verified PNG, JPEG, WEBP, or PDF upload under 650KB.',
           });
         }
       }
@@ -2002,10 +2056,74 @@ app.post(
         })
         .returning();
 
-      res.status(201).json({ document: doc });
+      res.status(201).json({ document: sanitizeDriverDocumentRecord(doc) });
     } catch (err) {
       console.error('Upload driver doc error:', err);
       res.status(500).json({ error: 'Unable to submit verification document.' });
+    }
+  }
+);
+
+app.get(
+  '/api/driver-documents/:id/file',
+  requireAuth,
+  async (req: AuthRequest, res) => {
+    try {
+      const docId = Number(req.params.id);
+      if (!Number.isInteger(docId) || docId <= 0) {
+        return res.status(400).json({ error: 'Invalid document ID.' });
+      }
+
+      const [row] = await db
+        .select({
+          doc: driverDocuments,
+          ownerUserId: driverProfiles.userId,
+        })
+        .from(driverDocuments)
+        .innerJoin(driverProfiles, eq(driverDocuments.driverId, driverProfiles.id))
+        .where(eq(driverDocuments.id, docId))
+        .limit(1);
+
+      if (!row) {
+        return res.status(404).json({ error: 'Document not found.' });
+      }
+
+      if (
+        !canAccessDriverDocument({
+          requesterRole: req.authUser!.role,
+          requesterUserId: req.authUser!.id,
+          ownerDriverUserId: row.ownerUserId,
+        })
+      ) {
+        return res
+          .status(403)
+          .json({ error: 'You do not have permission to access this document.' });
+      }
+
+      const parsed = parseAndValidateDocumentDataUrl(row.doc.fileUrl);
+      if (!parsed) {
+        return res.status(404).json({ error: 'Document scan file not available.' });
+      }
+
+      res.setHeader('Content-Type', parsed.mimeType);
+      res.setHeader(
+        'Content-Disposition',
+        `inline; filename="prodrivers-doc-${row.doc.id}.${parsed.extension}"`
+      );
+      res.setHeader(
+        'Cache-Control',
+        'no-store, no-cache, must-revalidate, private'
+      );
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'none'; sandbox"
+      );
+      return res.send(parsed.buffer);
+    } catch (err) {
+      console.error('Get driver document file error:', err);
+      return res.status(500).json({ error: 'Unable to load document file.' });
     }
   }
 );
@@ -2475,6 +2593,51 @@ app.get(
     } catch (err) {
       console.error('Owner dashboard error:', err);
       res.status(500).json({ error: 'Unable to load owner dashboard.' });
+    }
+  }
+);
+
+app.patch(
+  '/api/owner/profile',
+  requireAuth,
+  requireRole('VEHICLE_OWNER', 'ADMIN'),
+  async (req: AuthRequest, res) => {
+    try {
+      const [owner] = await db
+        .select()
+        .from(vehicleOwners)
+        .where(eq(vehicleOwners.userId, req.authUser!.id))
+        .limit(1);
+
+      if (!owner) {
+        return res.status(404).json({ error: 'Vehicle owner profile not found.' });
+      }
+
+      const { companyName, location, contactPhone } = req.body ?? {};
+
+      const [updated] = await db
+        .update(vehicleOwners)
+        .set({
+          companyName:
+            typeof companyName === 'string' && companyName.trim().length >= 2
+              ? companyName.trim()
+              : owner.companyName,
+          location:
+            typeof location === 'string' && location.trim()
+              ? location.trim()
+              : owner.location,
+          contactPhone:
+            typeof contactPhone === 'string' && contactPhone.trim().length >= 6
+              ? contactPhone.trim()
+              : owner.contactPhone,
+        })
+        .where(eq(vehicleOwners.id, owner.id))
+        .returning();
+
+      res.json({ owner: updated });
+    } catch (err) {
+      console.error('Update owner profile error:', err);
+      res.status(500).json({ error: 'Unable to update fleet owner profile.' });
     }
   }
 );
@@ -2963,6 +3126,12 @@ app.post(
         return res.status(404).json({ error: 'Rental booking not found.' });
       }
 
+      if (decision === 'ACCEPTED' && owner.verificationStatus !== 'VERIFIED') {
+        return res.status(403).json({
+          error: 'Only verified fleet owners can accept rental bookings.',
+        });
+      }
+
       const [vehicle] = await db
         .select()
         .from(vehicles)
@@ -3093,6 +3262,46 @@ app.get(
         .from(driverProfiles)
         .orderBy(desc(driverProfiles.createdAt));
 
+      const driverDocRows = await db
+        .select()
+        .from(driverDocuments)
+        .orderBy(desc(driverDocuments.createdAt));
+
+      const docsByDriverId = new Map<
+        number,
+        ReturnType<typeof sanitizeDriverDocumentRecord>[]
+      >();
+      for (const doc of driverDocRows) {
+        const list = docsByDriverId.get(doc.driverId) || [];
+        list.push(sanitizeDriverDocumentRecord(doc));
+        docsByDriverId.set(doc.driverId, list);
+      }
+
+      const enrichDriverWithDocs = (d: typeof driverProfiles.$inferSelect) => ({
+        ...d,
+        documents: docsByDriverId.get(d.id) || [],
+      });
+
+      const allOwners = await db
+        .select({
+          id: vehicleOwners.id,
+          userId: vehicleOwners.userId,
+          companyName: vehicleOwners.companyName,
+          location: vehicleOwners.location,
+          contactPhone: vehicleOwners.contactPhone,
+          verificationStatus: vehicleOwners.verificationStatus,
+          createdAt: vehicleOwners.createdAt,
+          ownerEmail: users.email,
+          ownerFullName: users.fullName,
+        })
+        .from(vehicleOwners)
+        .innerJoin(users, eq(vehicleOwners.userId, users.id))
+        .orderBy(desc(vehicleOwners.createdAt));
+
+      const pendingOwners = allOwners.filter(
+        (o) => o.verificationStatus === 'PENDING'
+      );
+
       const pendingVehicles = await db
         .select()
         .from(vehicles)
@@ -3129,13 +3338,16 @@ app.get(
         stats: {
           totalCustomers: Number(customerCount?.total ?? 0),
           registeredDrivers: Number(driverCount?.total ?? 0),
+          registeredOwners: allOwners.length,
           registeredVehicles: Number(vehicleCount?.total ?? 0),
           totalBookings: Number(bookingCount?.total ?? 0),
           grossRevenueNgn: Number(revenueAgg?.grossVolume ?? 0),
           commissionRatePct,
         },
-        pendingDrivers,
-        allDrivers,
+        pendingDrivers: pendingDrivers.map(enrichDriverWithDocs),
+        allDrivers: allDrivers.map(enrichDriverWithDocs),
+        pendingOwners,
+        allOwners,
         pendingVehicles,
         allVehicles,
         bookings: allBookings,
@@ -3208,6 +3420,58 @@ app.post(
 );
 
 app.post(
+  '/api/admin/owners/:id/verify',
+  requireAuth,
+  requireRole('ADMIN'),
+  async (req: AuthRequest, res) => {
+    try {
+      const ownerId = Number(req.params.id);
+      const status = String(req.body?.status || '').toUpperCase();
+      if (!['VERIFIED', 'REJECTED', 'PENDING'].includes(status)) {
+        return res.status(400).json({ error: 'Invalid verification status.' });
+      }
+
+      const [updated] = await db.transaction(async (tx) => {
+        const rows = await tx
+          .update(vehicleOwners)
+          .set({ verificationStatus: status })
+          .where(eq(vehicleOwners.id, ownerId))
+          .returning();
+
+        if (rows[0]) {
+          await createNotification(
+            {
+              userId: rows[0].userId,
+              type: 'VERIFICATION',
+              title: `Fleet Owner Verification ${status === 'VERIFIED' ? 'Approved' : status === 'REJECTED' ? 'Rejected' : 'Updated'}`,
+              message:
+                status === 'VERIFIED'
+                  ? 'Your fleet partner account is now verified. Approved vehicles can go live in the marketplace.'
+                  : status === 'REJECTED'
+                    ? 'Your fleet verification requires updates. Review your company details in your Owner Dashboard.'
+                    : 'Your fleet owner verification is pending administrative review.',
+              linkUrl: '/dashboard/owner',
+            },
+            tx as unknown as typeof db
+          );
+        }
+
+        return rows;
+      });
+
+      if (!updated) {
+        return res.status(404).json({ error: 'Fleet owner not found.' });
+      }
+
+      res.json({ owner: updated });
+    } catch (err) {
+      console.error('Admin verify owner error:', err);
+      res.status(500).json({ error: 'Unable to update fleet owner verification.' });
+    }
+  }
+);
+
+app.post(
   '/api/admin/vehicles/:id/approve',
   requireAuth,
   requireRole('ADMIN'),
@@ -3219,6 +3483,29 @@ app.post(
         return res.status(400).json({ error: 'Invalid approval status.' });
       }
 
+      const [existingVehicle] = await db
+        .select()
+        .from(vehicles)
+        .where(eq(vehicles.id, vehicleId))
+        .limit(1);
+
+      if (!existingVehicle) {
+        return res.status(404).json({ error: 'Vehicle not found.' });
+      }
+
+      const [owner] = await db
+        .select()
+        .from(vehicleOwners)
+        .where(eq(vehicleOwners.id, existingVehicle.ownerId))
+        .limit(1);
+
+      if (status === 'APPROVED' && (!owner || owner.verificationStatus !== 'VERIFIED')) {
+        return res.status(400).json({
+          error:
+            'Fleet owner must be verified before their vehicle listings can be approved.',
+        });
+      }
+
       const [updated] = await db.transaction(async (tx) => {
         const rows = await tx
           .update(vehicles)
@@ -3226,33 +3513,21 @@ app.post(
           .where(eq(vehicles.id, vehicleId))
           .returning();
 
-        if (rows[0]) {
-          const [owner] = await tx
-            .select({ userId: vehicleOwners.userId })
-            .from(vehicleOwners)
-            .where(eq(vehicleOwners.id, rows[0].ownerId))
-            .limit(1);
-
-          if (owner) {
-            await createNotification(
-              {
-                userId: owner.userId,
-                type: 'VERIFICATION',
-                title: `Vehicle Listing ${status === 'APPROVED' ? 'Approved' : status === 'REJECTED' ? 'Rejected' : 'Pending'}`,
-                message: `${rows[0].year} ${rows[0].make} ${rows[0].model} (${rows[0].plateNumber}) approval status is now ${status}.`,
-                linkUrl: '/dashboard/owner',
-              },
-              tx as unknown as typeof db
-            );
-          }
+        if (rows[0] && owner) {
+          await createNotification(
+            {
+              userId: owner.userId,
+              type: 'VERIFICATION',
+              title: `Vehicle Listing ${status === 'APPROVED' ? 'Approved' : status === 'REJECTED' ? 'Rejected' : 'Pending'}`,
+              message: `${rows[0].year} ${rows[0].make} ${rows[0].model} (${rows[0].plateNumber}) approval status is now ${status}.`,
+              linkUrl: '/dashboard/owner',
+            },
+            tx as unknown as typeof db
+          );
         }
 
         return rows;
       });
-
-      if (!updated) {
-        return res.status(404).json({ error: 'Vehicle not found.' });
-      }
 
       res.json({ vehicle: updated });
     } catch (err) {
@@ -3458,10 +3733,16 @@ app.patch(
 // ---------------- VITE / STATIC SERVING ----------------
 
 async function startServer() {
+  validateProductionAuthConfig();
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -3478,7 +3759,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`ProDrivers server listening on http://0.0.0.0:${PORT}`);
   });
 }

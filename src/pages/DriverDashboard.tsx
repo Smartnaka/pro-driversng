@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { AccountSettingsPanel } from '../components/AccountSettingsPanel';
 import { DashboardShell, type DashboardNavItem } from '../components/DashboardShell';
+import { DocumentPreviewModal } from '../components/DocumentPreviewModal';
 import {
   Button,
   Card,
@@ -44,10 +45,12 @@ import {
 
 interface DriverDoc {
   id: number;
+  driverId?: number;
   docType: string;
-  documentNumber: string;
-  fileUrl: string | null;
+  maskedDocumentNumber: string;
+  hasFile: boolean;
   status: string;
+  verifiedAt?: string | null;
   createdAt: string;
 }
 
@@ -117,6 +120,7 @@ export function DriverDashboard() {
   const [docType, setDocType] = useState('LASDRI_CERT');
   const [docNumber, setDocNumber] = useState('');
   const [docFileUrl, setDocFileUrl] = useState('');
+  const [previewDoc, setPreviewDoc] = useState<DriverDoc | null>(null);
 
   // Availability Block Form
   const [blockStart, setBlockStart] = useState('');
@@ -1146,15 +1150,29 @@ export function DriverDashboard() {
                 documents.map((d) => (
                   <div
                     key={d.id}
-                    className="flex items-center justify-between py-3 text-xs"
+                    className="flex flex-wrap items-center justify-between gap-2 py-3 text-xs"
                   >
                     <div>
                       <p className="font-medium text-[#111315]">
                         {d.docType.replace(/_/g, ' ')}
                       </p>
-                      <p className="font-mono text-slate-500">{d.documentNumber}</p>
+                      <p className="font-mono text-slate-500">
+                        {d.maskedDocumentNumber}
+                      </p>
                     </div>
-                    <StatusText status={d.status} />
+                    <div className="flex items-center gap-2">
+                      {d.hasFile ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setPreviewDoc(d)}
+                        >
+                          View Scan
+                        </Button>
+                      ) : null}
+                      <StatusText status={d.status} />
+                    </div>
                   </div>
                 ))
               )}
@@ -1164,6 +1182,13 @@ export function DriverDashboard() {
       ) : (
         <AccountSettingsPanel />
       )}
+
+      <DocumentPreviewModal
+        docId={previewDoc?.id ?? null}
+        title={previewDoc ? previewDoc.docType.replace(/_/g, ' ') : ''}
+        subtitle={previewDoc?.maskedDocumentNumber}
+        onClose={() => setPreviewDoc(null)}
+      />
     </DashboardShell>
   );
 }

@@ -31,3 +31,24 @@ export async function apiRequest<T>(
   }
   return data as T;
 }
+
+export async function apiFetchBlob(
+  path: string
+): Promise<{ blob: Blob; contentType: string }> {
+  const headers = new Headers();
+  if (tokenGetter) {
+    const token = await tokenGetter();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+  }
+
+  const res = await fetch(path, { headers });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  const contentType = res.headers.get('content-type') || 'application/octet-stream';
+  const blob = await res.blob();
+  return { blob, contentType };
+}

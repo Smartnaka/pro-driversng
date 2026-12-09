@@ -27,9 +27,9 @@ ProDrivers is a full-stack mobility marketplace connecting customers with LASDRI
 | Layer | Technology | Entry / Key Files |
 | --- | --- | --- |
 | **Frontend** | React 19, TypeScript, Tailwind CSS v4, React Router v7, Lucide Icons | `src/App.tsx`, `src/context/AuthContext.tsx`, `src/lib/api.ts` |
-| **Backend API** | Express 4 (Node.js ESM TypeScript via Node 22+ / `tsx`) | `server.ts`, `src/server/auth.ts`, `src/server/bookings.ts`, `src/server/pricing.ts`, `src/server/payment-lifecycle.ts` |
+| **Backend API** | Express 4 (Node.js ESM TypeScript via Node 22+ / `tsx`) | `server.ts`, `src/server/auth.ts`, `src/server/bookings.ts`, `src/server/password-reset.ts`, `src/server/identity-docs.ts`, `src/server/payment-lifecycle.ts` |
 | **Database & ORM** | Cloud SQL (PostgreSQL) via `pg` Pool + Drizzle ORM / Drizzle Kit | `src/db/index.ts`, `src/db/schema.ts`, `src/db/drizzle.config.ts`, `src/server/payment-repository.ts` |
-| **Authentication** | Firebase Auth (Google Sign-In) + `scrypt` / HMAC-SHA256 email sessions | `src/lib/firebase.ts`, `src/lib/firebase-admin.ts`, `firebase-applet-config.json` |
+| **Authentication** | Firebase Auth (Google Sign-In) + `scrypt` / HMAC-SHA256 email sessions | `src/lib/firebase.ts`, `src/lib/firebase-admin.ts`, `src/server/mailer.ts`, `firebase-applet-config.json` |
 | **Payments & Refunds** | Paystack REST API (`/transaction/*`, `/refund`) + HMAC-SHA512 webhook | `src/server/paystack.ts`, `src/server/payment-lifecycle.ts`, `server.ts` (`/api/payments/*`) |
 | **Static Assets & Maps** | Vite 8 bundle + `vite.config.ts` `src/assets` copy + Google Maps Embed | `vite.config.ts`, `/api/config` |
 
@@ -62,10 +62,20 @@ All configuration variables referenced in `server.ts`, `src/db/index.ts`, `src/d
 | `SQL_PASSWORD` | Server | **Yes** | None | Secret | Password for `SQL_USER`. |
 | `SQL_ADMIN_USER` | Migration CLI | Migrations only | None | Secret | Privileged DDL user required exclusively by `src/db/drizzle.config.ts` (`drizzle-kit push` / `migrate`). Never use for runtime app traffic. |
 | `SQL_ADMIN_PASSWORD` | Migration CLI | Migrations only | None | Secret | Password for `SQL_ADMIN_USER`. |
-| `AUTH_SESSION_SECRET` | Server | **Critical (Yes)** | Random 32-byte hex generated per process startup | Secret | HMAC-SHA256 signing key for `pd.*` email/password bearer tokens (`src/server/auth.ts`). **If unset, every server restart or horizontal replica uses a different secret, immediately logging out all email/password users.** |
+| `AUTH_SESSION_SECRET` | Server | **Critical (Yes, >= 32 chars)** | Ephemeral dev-only secret (non-prod only) | Secret | HMAC-SHA256 signing key for `pd.*` email/password bearer tokens (`src/server/auth.ts`). **In `NODE_ENV=production`, `validateProductionAuthConfig()` fails startup immediately if unset or shorter than 32 characters.** |
+| `ADMIN_EMAILS` | Server | Optional | `""` | Internal | Comma-separated allowlist of email addresses granted `ADMIN` role automatically when authenticated with `email_verified: true`. Replaces legacy hardcoded admin emails. |
+| `ADMIN_BOOTSTRAP_TOKEN` | Server | Optional | `""` | Secret | Minimum 24-character token verified via SHA-256 `crypto.timingSafeEqual` by `POST /api/auth/admin-bootstrap` to promote an authenticated account to `ADMIN`. |
+| `SEED_ADMIN_EMAIL` | Seed CLI / Startup | Optional | `admin@demo.prodrivers.ng` | Internal | Email assigned to the demo operations admin record inserted when `ensureSeeded()` runs on an empty database. |
 | `PAYSTACK_SECRET_KEY` | Server | **Yes** (Required in `production`) | Unset (Dev-only `SANDBOX_UNCONFIGURED`) | Secret | Paystack secret key (`sk_live_...` or `sk_test_...`). Used for `/transaction/initialize`, `/transaction/verify`, `/refund`, and HMAC-SHA512 webhook verification. **Sandbox mode is disabled in `NODE_ENV=production` and whenever `PAYSTACK_SECRET_KEY` is set** (missing key in production returns `503`). |
 | `PAYSTACK_PUBLIC_KEY` | Server -> Client | Optional | `""` | Public | Exposed via `GET /api/config` (`paystackPublicKey`). |
-| `SMTP_HOST` | Server | Recommended | Unset | Internal / Secret | Checked in `POST /api/auth/password-reset/request`: when unset, non-admin reset requests include `previewResetAvailable: true` and `previewCode` in the JSON response for local testing. Setting `SMTP_HOST` disables returning reset codes in API responses (integrate an SMTP mailer before enabling in production). |
+| `EMAIL_FROM` | Server | Recommended | `no-reply@prodrivers.ng` | Public | Sender address used for outbound password reset emails (`src/server/mailer.ts`). |
+| `RESEND_API_KEY` | Server | **Yes** (or Webhook/SMTP) | Unset | Secret | Resend HTTPS API key for password reset email delivery (`https://api.resend.com/emails`). Reset codes are never returned in HTTP responses. |
+| `EMAIL_WEBHOOK_URL` | Server | Alternative to Resend/SMTP | Unset | Internal | Outbound HTTPS webhook endpoint for delivering password reset emails (`type: "password_reset"`). Paired with optional Bearer `EMAIL_WEBHOOK_TOKEN`. |
+| `EMAIL_WEBHOOK_TOKEN` | Server | Optional | Unset | Secret | Bearer token sent in `Authorization` header when `EMAIL_WEBHOOK_URL` is configured. |
+| `SMTP_HOST` | Server | Alternative to Resend/Webhook | Unset | Internal | SMTP server hostname for `STARTTLS`/TLS password reset delivery (`SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`). |
+| `SMTP_PORT` | Server | Optional | `587` | Public | SMTP port (`465` enables implicit TLS; `587` upgrades via `STARTTLS` when advertised). |
+| `SMTP_SECURE` | Server | Optional | `false` (`true` on port `465`) | Public | Set `true` for implicit TLS SMTP connections. |
+| `SMTP_USER` / `SMTP_PASS` | Server | Optional | Unset | Secret | SMTP `AUTH LOGIN` credentials when using authenticated SMTP relays. |
 | `VITE_GOOGLE_MAPS_API_KEY` | Client / Server | Optional | `""` | Public (HTTP-referrer restricted) | Embedded by Vite (`import.meta.env`) and checked by `GET /api/config` (`mapsApiKeyConfigured`) for Lagos route/pickup map embeds. Restrict by HTTP referrer in Google Cloud Console. |
 | `GEMINI_API_KEY` | Server | Optional | Unset | Secret | Declared in `.env.example` for optional AI integrations; not required by core marketplace booking/payment paths. |
 
@@ -103,20 +113,28 @@ ProDrivers implements a **dual-provider bearer authentication architecture** man
 1. Client invokes `signInWithPopup(auth, googleAuthProvider)` with `googleLoginInFlightRef` guard to prevent `onAuthStateChanged` from firing a competing sync before role intent is sent.
 2. Client obtains Firebase ID token and calls `POST /api/auth/firebase-sync` (optionally passing `{ role: 'DRIVER' | 'VEHICLE_OWNER' }`).
 3. Server verifies the Firebase JWT via `adminAuth.verifyIdToken` -> `getOrCreateFirebaseUser`:
-   - Matches existing user by normalized email (linking Firebase `uid` and updating avatar if provided).
-   - **Bootstrap Admin Rule:** Email matching `ADMIN_EMAIL` (`adeotiisrael2022@gmail.com` in `src/server/auth.ts`) is automatically assigned `role = 'ADMIN'`.
-   - If `requestedRole` is `DRIVER` or `VEHICLE_OWNER` and the user is currently `CUSTOMER` without a partner profile, `/api/auth/firebase-sync` upgrades `users.role` and creates the partner record (`driver_profiles` defaults to `verificationStatus = 'PENDING'`).
+   - Looks up existing account by `uid` first; if linking an existing account by email, requires `decodedToken.email_verified === true` (unverified emails fail with `EmailVerificationRequiredError`).
+   - **Administrator Provisioning:** No hardcoded admin email exists in source. A user is granted `ADMIN` only if (a) `email_verified === true` and their normalized email matches `ADMIN_EMAILS`, or (b) an authenticated session calls `POST /api/auth/admin-bootstrap` with a valid 24+ char `ADMIN_BOOTSTRAP_TOKEN` checked via `timingSafeEqual`.
+   - If `requestedRole` is `DRIVER` or `VEHICLE_OWNER` and the user is currently `CUSTOMER` without a partner profile, `/api/auth/firebase-sync` upgrades `users.role` and creates the partner record (`driver_profiles` and `vehicle_owners` both default to `verificationStatus = 'PENDING'`).
 
 #### Flow C: Password Reset & Account Management
-- `POST /api/auth/password-reset/request` generates an 8-character uppercase hex token, stores only its SHA-256 hash in `password_reset_tokens` (30-minute TTL), and returns generic confirmation.
-- `POST /api/auth/password-reset/confirm` checks non-expired, unused (`usedAt IS NULL`) matching token hash and transactionally updates `users.passwordHash` + marks `usedAt`.
+- `POST /api/auth/password-reset/request` (`src/server/password-reset.ts`):
+  - Enforces sliding-window throttling unconditionally before database lookup (`12` requests / 15 min per IP; `4` requests / 60 min + 60s cooldown per email) returning `429` + `Retry-After` to prevent brute-force flooding or email enumeration.
+  - Generates a 64-bit (`XXXX-XXXX-XXXX-XXXX`) code, invalidates prior unused tokens, stores only its SHA-256 hash in `password_reset_tokens` (15-minute TTL), delivers the code exclusively through `EnvMailTransport` (`RESEND_API_KEY`, `EMAIL_WEBHOOK_URL`, or `SMTP_HOST`), and never returns reset codes in HTTP responses.
+- `POST /api/auth/password-reset/confirm`:
+  - Locks out after `5` incorrect code attempts per email (`429`, invalidating active unused tokens) or `15` failures per IP within 15 minutes.
+  - On valid match, transactionally updates `users.passwordHash` and marks tokens consumed (`usedAt`).
 - `POST /api/auth/me/deactivate` requires password confirmation (if `hasPassword`) and sets `users.isActive = false` (disallowed for `ADMIN`). Deactivated accounts fail `requireAuth` immediately with `401` or `403` on login.
 
-### 3.3 Authorization & Privacy Guardrails
+### 3.3 Authorization, Partner Verification & Identity Document Guardrails
 
 - **Middleware:** `requireAuth` populates `req.authUser`; `requireRole(...roles)` enforces `CUSTOMER | DRIVER | VEHICLE_OWNER | ADMIN` (`403` on mismatch).
-- **Resource Ownership:** `GET /api/bookings/:id` permits only `ADMIN`, `booking.customerId`, assigned `driver.userId`, or assigned vehicle's `owner.userId`.
-- **PII Redaction:** Partner views (`/api/driver/me`, `/api/owner/me`, and partner calls to `/api/bookings/:id`) redact `customerEmail` (`""`) and mask `customerPhone` (`"Shared on confirmation"`) unless booking status is `CONFIRMED`, `IN_PROGRESS`, or `COMPLETED`.
+- **Owner & Driver Verification Enforcement:** Both `driver_profiles` and `vehicle_owners` start in `verificationStatus = 'PENDING'`. Public listings (`GET /api/cars`, `GET /api/cars/:id`), booking creation (`createTransactionalBooking`), partner acceptance (`POST /api/owner/bookings/:id/decision`, `POST /api/driver/bookings/:id/decision`), and admin vehicle approval (`POST /api/admin/vehicles/:id/approve`) enforce `verificationStatus === 'VERIFIED'` for the partner.
+- **Identity Document Protection (`src/server/identity-docs.ts`):**
+  - Uploads (`POST /api/driver/documents`) accept only PNG, JPEG, WEBP, or PDF `data:` payloads `<= 650 KB` whose decoded binary magic bytes match their declared MIME type (external `https://` URLs and active scripts/HTML/SVG are rejected).
+  - Listing responses (`/api/driver/me`, `/api/admin/overview`, `/api/driver/documents`) strip raw `fileUrl` payloads and return only `maskedDocumentNumber` + `hasFile`.
+  - Binary files are streamed exclusively through `GET /api/driver-documents/:id/file` (`requireAuth`, restricted to `ADMIN` or owning driver `userId`) with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: default-src 'none'; sandbox`.
+- **Resource Ownership & PII Redaction:** `GET /api/bookings/:id` permits only `ADMIN`, `booking.customerId`, assigned `driver.userId`, or assigned vehicle's `owner.userId`. Partner views redact `customerEmail` and mask `customerPhone` until confirmed.
 
 ---
 
@@ -325,22 +343,27 @@ Response (`200 OK`):
 | --- | --- | --- | --- |
 | Customer Cancel | `POST /api/bookings/:id/cancel` | `{}` | `CANCELLED` (unpaid) or executes Paystack `/refund` -> `REFUNDED` (if paid) |
 | Open Dispute | `POST /api/bookings/:id/dispute` | `{"reason":"Driver delayed 45 mins"}` | Sets `disputeStatus: "OPEN"` |
-| Driver Accept/Reject | `POST /api/driver/bookings/:id/decision` | `{"decision":"ACCEPTED"}` | `ACCEPTED` (conflict-checked) or `REJECTED` (`CANCELLED` unpaid / Paystack refund if paid) |
+| Driver Accept/Reject | `POST /api/driver/bookings/:id/decision` | `{"decision":"ACCEPTED"}` | `ACCEPTED` (verified driver + conflict-checked) or `REJECTED` (`CANCELLED` unpaid / Paystack refund if paid) |
 | Driver Trip Progress | `POST /api/driver/bookings/:id/status` | `{"status":"IN_PROGRESS"}` | `CONFIRMED -> IN_PROGRESS -> COMPLETED` |
-| Owner Accept/Reject | `POST /api/owner/bookings/:id/decision` | `{"decision":"ACCEPTED"}` | `ACCEPTED` or `REJECTED` (`CANCELLED` unpaid / Paystack refund if paid) |
+| Driver Document Scan | `GET /api/driver-documents/:id/file` | — | Streams authorized PNG/JPEG/WEBP/PDF binary (`ADMIN` or owning driver only; `no-store`, `nosniff`, `sandbox`) |
+| Owner Profile Update | `PATCH /api/owner/profile` | `{"companyName":"...","location":"...","contactPhone":"..."}` | Updates fleet partner profile |
+| Owner Accept/Reject | `POST /api/owner/bookings/:id/decision` | `{"decision":"ACCEPTED"}` | `ACCEPTED` (verified owner + conflict-checked) or `REJECTED` (`CANCELLED` unpaid / Paystack refund if paid) |
+| Admin Bootstrap | `POST /api/auth/admin-bootstrap` | `{"bootstrapToken":"<ADMIN_BOOTSTRAP_TOKEN>"}` | Elevates authenticated session when `ADMIN_BOOTSTRAP_TOKEN` (`>= 24` chars) matches |
 | Admin Verify Driver | `POST /api/admin/drivers/:id/verify` | `{"status":"VERIFIED"}` | Updates profile + marks driver docs `VERIFIED` |
-| Admin Approve Vehicle | `POST /api/admin/vehicles/:id/approve` | `{"status":"APPROVED"}` | Publishes vehicle to `/api/cars` |
+| Admin Verify Owner | `POST /api/admin/owners/:id/verify` | `{"status":"VERIFIED"}` | Updates fleet partner verification status (`VERIFIED` / `REJECTED` / `PENDING`) |
+| Admin Approve Vehicle | `POST /api/admin/vehicles/:id/approve` | `{"status":"APPROVED"}` | Requires `owner.verificationStatus === 'VERIFIED'` before publishing vehicle to `/api/cars` |
 | Admin Booking Override | `PATCH /api/admin/bookings/:id` | `{"status":"REFUNDED","disputeStatus":"RESOLVED","note":"Dispute settled"}` | Invokes Paystack `/refund` when setting `REFUNDED`; writes `booking_status_logs` |
 | Admin Direct Refund | `POST /api/admin/bookings/:id/refund` | `{"reason":"Dispute settlement","resolveDispute":true}` | Claims refund lock, executes Paystack `/refund`, settles ledger |
 | Admin Commission | `PATCH /api/admin/settings/commission` | `{"commissionRatePct":12}` | `0`–`40`%, persisted in `platform_settings` |
 
 ### 4.7 Standard Error Codes
 
-- `400 Bad Request` — Validation error, invalid ID, disallowed status transition, exact amount/currency verification mismatch, or hourly vehicle rental attempt.
+- `400 Bad Request` — Validation error, invalid ID, disallowed status transition, exact amount/currency verification mismatch, invalid reset code, unverified owner vehicle approval, or invalid document upload.
 - `401 Unauthorized` — Missing/expired/invalid Bearer token or invalid Paystack webhook signature.
-- `403 Forbidden` — Insufficient RBAC role, `sandboxConfirm` attempted in production or with live key configured, unverified driver accepting booking, or deactivated account.
+- `403 Forbidden` — Insufficient RBAC role, `sandboxConfirm` attempted in production or with live key configured, unverified driver/owner accepting booking, unauthorized document access, invalid admin bootstrap token, or deactivated account.
 - `404 Not Found` — Resource does not exist or caller fails ownership check.
 - `409 Conflict` — Duplicate email/review, double-payment attempt, concurrent refund conflict (`REFUND_CONFLICT`), or overlapping booking/availability block.
+- `429 Too Many Requests` — Password reset request or confirmation attempt throttled/locked out (includes `Retry-After` header).
 - `502 Bad Gateway` — Upstream Paystack checkout or refund rejection/network timeout (refund lock automatically released on failure).
 - `503 Service Unavailable` — Paystack secret key unset in `NODE_ENV=production` or on webhook endpoint.
 

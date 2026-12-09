@@ -201,6 +201,7 @@ export async function createTransactionalBooking(payload: CreateBookingPayload) 
     }
 
     let vehicleRow: typeof vehicles.$inferSelect | null = null;
+    let ownerRow: typeof vehicleOwners.$inferSelect | null = null;
     if (payload.vehicleId) {
       const rows = await tx
         .select()
@@ -209,6 +210,17 @@ export async function createTransactionalBooking(payload: CreateBookingPayload) 
         .limit(1);
       if (rows.length === 0) throw new Error('Selected vehicle does not exist.');
       vehicleRow = rows[0];
+      const ownerRows = await tx
+        .select()
+        .from(vehicleOwners)
+        .where(eq(vehicleOwners.id, vehicleRow.ownerId))
+        .limit(1);
+      ownerRow = ownerRows[0] ?? null;
+      if (!ownerRow || ownerRow.verificationStatus !== 'VERIFIED') {
+        throw new Error(
+          'Only vehicles from verified fleet owners can be booked on ProDrivers.'
+        );
+      }
       if (vehicleRow.approvalStatus !== 'APPROVED') {
         throw new Error('Only approved vehicles are available for booking.');
       }
@@ -311,24 +323,17 @@ export async function createTransactionalBooking(payload: CreateBookingPayload) 
       );
     }
 
-    if (vehicleRow) {
-      const [ownerRow] = await tx
-        .select()
-        .from(vehicleOwners)
-        .where(eq(vehicleOwners.id, vehicleRow.ownerId))
-        .limit(1);
-      if (ownerRow) {
-        await createNotification(
-          {
-            userId: ownerRow.userId,
-            type: 'BOOKING',
-            title: `New Vehicle Reservation (${bookingCode})`,
-            message: `${vehicleRow.year} ${vehicleRow.make} ${vehicleRow.model} reserved by ${payload.customerName}.`,
-            linkUrl: `/dashboard/bookings/${created.id}`,
-          },
-          tx as unknown as typeof db
-        );
-      }
+    if (vehicleRow && ownerRow) {
+      await createNotification(
+        {
+          userId: ownerRow.userId,
+          type: 'BOOKING',
+          title: `New Vehicle Reservation (${bookingCode})`,
+          message: `${vehicleRow.year} ${vehicleRow.make} ${vehicleRow.model} reserved by ${payload.customerName}.`,
+          linkUrl: `/dashboard/bookings/${created.id}`,
+        },
+        tx as unknown as typeof db
+      );
     }
 
     return { booking: created, quote };

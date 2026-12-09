@@ -11,7 +11,6 @@ export function ResetPasswordPage() {
   const [newPassword, setNewPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
-  const [previewCode, setPreviewCode] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -26,13 +25,11 @@ export function ResetPasswordPage() {
     try {
       const res = await apiRequest<{
         message: string;
-        previewCode?: string;
       }>('/api/auth/password-reset/request', {
         method: 'POST',
         body: JSON.stringify({ email: email.trim() }),
       });
       setMessage(res.message);
-      if (res.previewCode) setPreviewCode(res.previewCode);
       setStep('CONFIRM');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to send reset.');
@@ -89,11 +86,6 @@ export function ResetPasswordPage() {
         {message ? (
           <div className="mt-4 rounded-xl border border-slate-200 bg-[#F5F6F8] p-3 text-xs text-slate-700">
             <p>{message}</p>
-            {previewCode ? (
-              <p className="mt-1.5 font-mono font-semibold text-emerald-700">
-                Preview Reset Code: {previewCode}
-              </p>
-            ) : null}
           </div>
         ) : null}
 
@@ -116,7 +108,7 @@ export function ResetPasswordPage() {
               />
             </div>
             <Button type="submit" className="w-full" disabled={loading}>
-              {loading ? 'Generating Code...' : 'Send Reset Code'}
+              {loading ? 'Sending Instructions...' : 'Send Reset Code'}
             </Button>
           </form>
         ) : step === 'CONFIRM' ? (
@@ -132,7 +124,7 @@ export function ResetPasswordPage() {
                 id="reset-code"
                 value={code}
                 onChange={(e) => setCode(e.target.value)}
-                placeholder="Enter 8-character code"
+                placeholder="Enter reset code from your email (e.g. ABCD-1234-EF56-7890)"
                 required
               />
             </div>

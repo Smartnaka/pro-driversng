@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { AccountSettingsPanel } from '../components/AccountSettingsPanel';
 import { DashboardShell, type DashboardNavItem } from '../components/DashboardShell';
+import { DocumentPreviewModal } from '../components/DocumentPreviewModal';
 import { Button, Card, Input, Select, StatusText } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/api';
@@ -19,17 +20,47 @@ import {
   type Vehicle,
 } from '../lib/format';
 
+interface SanitizedDriverDoc {
+  id: number;
+  driverId: number;
+  docType: string;
+  maskedDocumentNumber: string;
+  hasFile: boolean;
+  status: string;
+  verifiedAt: string | null;
+  createdAt: string;
+}
+
+interface AdminDriverItem extends DriverProfile {
+  documents?: SanitizedDriverDoc[];
+}
+
+interface AdminOwnerItem {
+  id: number;
+  userId: number;
+  companyName: string;
+  location: string;
+  contactPhone: string;
+  verificationStatus: string;
+  ownerEmail: string;
+  ownerFullName: string;
+  createdAt: string;
+}
+
 interface AdminOverview {
   stats: {
     totalCustomers: number;
     registeredDrivers: number;
+    registeredOwners: number;
     registeredVehicles: number;
     totalBookings: number;
     grossRevenueNgn: number;
     commissionRatePct: number;
   };
-  pendingDrivers: DriverProfile[];
-  allDrivers: DriverProfile[];
+  pendingDrivers: AdminDriverItem[];
+  allDrivers: AdminDriverItem[];
+  pendingOwners: AdminOwnerItem[];
+  allOwners: AdminOwnerItem[];
   pendingVehicles: Vehicle[];
   allVehicles: Vehicle[];
   bookings: BookingRecord[];
@@ -53,6 +84,7 @@ export function AdminDashboard() {
   const [tab, setTab] = useState<AdminTab>('VERIFICATIONS');
   const [loading, setLoading] = useState(true);
   const [commissionInput, setCommissionInput] = useState(10);
+  const [previewDoc, setPreviewDoc] = useState<SanitizedDriverDoc | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -87,6 +119,23 @@ export function AdminDashboard() {
       loadOverview();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to update driver.');
+    }
+  }
+
+  async function verifyOwner(ownerId: number, status: 'VERIFIED' | 'REJECTED') {
+    setError(null);
+    setMessage(null);
+    try {
+      await apiRequest(`/api/admin/owners/${ownerId}/verify`, {
+        method: 'POST',
+        body: JSON.stringify({ status }),
+      });
+      setMessage(`Fleet owner #${ownerId} marked ${status}.`);
+      loadOverview();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to update fleet owner.'
+      );
     }
   }
 
@@ -158,8 +207,14 @@ export function AdminDashboard() {
   }
 
   const pendingQueueCount = data
-    ? data.pendingDrivers.length + data.pendingVehicles.length
+    ? data.pendingDrivers.length +
+      data.pendingOwners.length +
+      data.pendingVehicles.length
     : 0;
+
+  const ownersById = new Map(
+    (data?.allOwners || []).map((owner) => [owner.id, owner])
+  );
 
   const navItems: DashboardNavItem[] = [
     {
@@ -236,86 +291,182 @@ export function AdminDashboard() {
           </div>
 
           {tab === 'VERIFICATIONS' ? (
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-              <Card className="p-6">
-                <h2 className="font-display text-lg font-semibold text-[#111315]">
-                  Driver Verifications ({data.allDrivers.length})
-                </h2>
-                <div className="mt-4 divide-y divide-slate-100">
-                  {data.allDrivers.map((d) => (
-                    <div
-                      key={d.id}
-                      className="flex flex-wrap items-center justify-between gap-3 py-3.5"
-                    >
-                      <div>
-                        <p className="text-sm font-semibold text-[#111315]">
-                          {d.fullName}
-                        </p>
-                        <p className="text-xs text-slate-500">
-                          {d.location} · {d.yearsExperience} yrs
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <StatusText status={d.verificationStatus} />
-                        {d.verificationStatus !== 'VERIFIED' ? (
-                          <Button
-                            size="sm"
-                            variant="primary"
-                            onClick={() => verifyDriver(d.id, 'VERIFIED')}
-                          >
-                            Verify
-                          </Button>
+            <div className="space-y-6">
+              <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+                <Card className="p-6">
+                  <h2 className="font-display text-lg font-semibold text-[#111315]">
+                    Driver Verifications ({data.allDrivers.length})
+                  </h2>
+                  <div className="mt-4 divide-y divide-slate-100">
+                    {data.allDrivers.map((d) => (
+                      <div key={d.id} className="py-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div>
+                            <p className="text-sm font-semibold text-[#111315]">
+                              {d.fullName}
+                            </p>
+                            <p className="text-xs text-slate-500">
+                              {d.location} · {d.yearsExperience} yrs
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <StatusText status={d.verificationStatus} />
+                            {d.verificationStatus !== 'VERIFIED' ? (
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                onClick={() => verifyDriver(d.id, 'VERIFIED')}
+                              >
+                                Verify
+                              </Button>
+                            ) : null}
+                            {d.verificationStatus !== 'REJECTED' ? (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => verifyDriver(d.id, 'REJECTED')}
+                              >
+                                Reject
+                              </Button>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        {d.documents && d.documents.length > 0 ? (
+                          <div className="mt-2.5 space-y-1.5 rounded-lg bg-[#F5F6F8] p-2.5">
+                            {d.documents.map((doc) => (
+                              <div
+                                key={doc.id}
+                                className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                              >
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-medium text-slate-700">
+                                    {doc.docType.replace(/_/g, ' ')}
+                                  </span>
+                                  <span className="font-mono text-slate-500">
+                                    {doc.maskedDocumentNumber}
+                                  </span>
+                                  <StatusText status={doc.status} />
+                                </div>
+                                {doc.hasFile ? (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => setPreviewDoc(doc)}
+                                  >
+                                    View Scan
+                                  </Button>
+                                ) : (
+                                  <span className="text-slate-400">No file</span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
                         ) : null}
-                        {d.verificationStatus !== 'REJECTED' ? (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => verifyDriver(d.id, 'REJECTED')}
-                          >
-                            Reject
-                          </Button>
-                        ) : null}
                       </div>
-                    </div>
-                  ))}
-                </div>
-              </Card>
+                    ))}
+                  </div>
+                </Card>
+
+                <Card className="p-6">
+                  <h2 className="font-display text-lg font-semibold text-[#111315]">
+                    Vehicle Approvals ({data.allVehicles.length})
+                  </h2>
+                  <div className="mt-4 divide-y divide-slate-100">
+                    {data.allVehicles.map((v) => {
+                      const owner = ownersById.get(v.ownerId);
+                      const ownerVerified = owner?.verificationStatus === 'VERIFIED';
+                      return (
+                        <div
+                          key={v.id}
+                          className="flex flex-wrap items-center justify-between gap-3 py-3.5"
+                        >
+                          <div>
+                            <p className="text-sm font-semibold text-[#111315]">
+                              {v.year} {v.make} {v.model}
+                            </p>
+                            <p className="text-xs text-slate-500">
+                              {v.plateNumber} · {v.location} ·{' '}
+                              {formatNaira(v.dailyRateNgn)}/day
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-slate-500">
+                              Owner: {owner?.companyName || `#${v.ownerId}`} (
+                              {owner?.verificationStatus || 'UNKNOWN'})
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <StatusText status={v.approvalStatus} />
+                            {v.approvalStatus !== 'APPROVED' ? (
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                disabled={!ownerVerified}
+                                title={
+                                  ownerVerified
+                                    ? 'Approve vehicle for marketplace'
+                                    : 'Verify fleet owner before approving vehicle'
+                                }
+                                onClick={() => approveVehicle(v.id, 'APPROVED')}
+                              >
+                                {ownerVerified ? 'Approve' : 'Owner Unverified'}
+                              </Button>
+                            ) : null}
+                            {v.approvalStatus !== 'REJECTED' ? (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => approveVehicle(v.id, 'REJECTED')}
+                              >
+                                Reject
+                              </Button>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </Card>
+              </div>
 
               <Card className="p-6">
                 <h2 className="font-display text-lg font-semibold text-[#111315]">
-                  Vehicle Approvals ({data.allVehicles.length})
+                  Fleet Owner Verifications ({data.allOwners.length})
                 </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Verify fleet partners before their vehicles can be approved for public listings and bookings.
+                </p>
                 <div className="mt-4 divide-y divide-slate-100">
-                  {data.allVehicles.map((v) => (
+                  {data.allOwners.map((owner) => (
                     <div
-                      key={v.id}
+                      key={owner.id}
                       className="flex flex-wrap items-center justify-between gap-3 py-3.5"
                     >
                       <div>
                         <p className="text-sm font-semibold text-[#111315]">
-                          {v.year} {v.make} {v.model}
+                          {owner.companyName}
                         </p>
                         <p className="text-xs text-slate-500">
-                          {v.plateNumber} · {v.location} ·{' '}
-                          {formatNaira(v.dailyRateNgn)}/day
+                          {owner.ownerFullName} ({owner.ownerEmail}) ·{' '}
+                          {owner.location} · {owner.contactPhone}
                         </p>
                       </div>
                       <div className="flex items-center gap-2">
-                        <StatusText status={v.approvalStatus} />
-                        {v.approvalStatus !== 'APPROVED' ? (
+                        <StatusText status={owner.verificationStatus} />
+                        {owner.verificationStatus !== 'VERIFIED' ? (
                           <Button
                             size="sm"
                             variant="primary"
-                            onClick={() => approveVehicle(v.id, 'APPROVED')}
+                            onClick={() => verifyOwner(owner.id, 'VERIFIED')}
                           >
-                            Approve
+                            Verify Owner
                           </Button>
                         ) : null}
-                        {v.approvalStatus !== 'REJECTED' ? (
+                        {owner.verificationStatus !== 'REJECTED' ? (
                           <Button
                             size="sm"
                             variant="outline"
-                            onClick={() => approveVehicle(v.id, 'REJECTED')}
+                            onClick={() => verifyOwner(owner.id, 'REJECTED')}
                           >
                             Reject
                           </Button>
@@ -496,6 +647,12 @@ export function AdminDashboard() {
           )}
         </div>
       )}
+      <DocumentPreviewModal
+        docId={previewDoc?.id ?? null}
+        title={previewDoc ? previewDoc.docType.replace(/_/g, ' ') : ''}
+        subtitle={previewDoc?.maskedDocumentNumber}
+        onClose={() => setPreviewDoc(null)}
+      />
     </DashboardShell>
   );
 }

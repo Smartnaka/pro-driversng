@@ -41,6 +41,10 @@ async function runIdempotentSeed(): Promise<void> {
     .values({ key: 'commission_rate_pct', value: '10' })
     .onConflictDoNothing();
 
+  const seedAdminEmail =
+    process.env.SEED_ADMIN_EMAIL?.trim().toLowerCase() ||
+    'admin@demo.prodrivers.ng';
+
   const [
     adminUser,
     customerAdaeze,
@@ -56,9 +60,9 @@ async function runIdempotentSeed(): Promise<void> {
     .insert(users)
     .values([
       {
-        uid: 'demo-admin-adeoti',
-        email: 'adeotiisrael2022@gmail.com',
-        fullName: 'Israel Adeoti',
+        uid: 'demo-admin-ops',
+        email: seedAdminEmail,
+        fullName: 'ProDrivers Operations Admin',
         phone: '+234 803 000 0001',
         role: 'ADMIN',
         isDemo: true,
