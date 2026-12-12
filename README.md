@@ -65,7 +65,10 @@ All configuration variables referenced in `server.ts`, `src/db/index.ts`, `src/d
 | `AUTH_SESSION_SECRET` | Server | **Critical (Yes, >= 32 chars)** | Ephemeral dev-only secret (non-prod only) | Secret | HMAC-SHA256 signing key for `pd.*` email/password bearer tokens (`src/server/auth.ts`). **In `NODE_ENV=production`, `validateProductionAuthConfig()` fails startup immediately if unset or shorter than 32 characters.** |
 | `ADMIN_EMAILS` | Server | Optional | `""` | Internal | Comma-separated allowlist of email addresses granted `ADMIN` role automatically when authenticated with `email_verified: true`. Replaces legacy hardcoded admin emails. |
 | `ADMIN_BOOTSTRAP_TOKEN` | Server | Optional | `""` | Secret | Minimum 24-character token verified via SHA-256 `crypto.timingSafeEqual` by `POST /api/auth/admin-bootstrap` to promote an authenticated account to `ADMIN`. |
-| `SEED_ADMIN_EMAIL` | Seed CLI / Startup | Optional | `admin@demo.prodrivers.ng` | Internal | Email assigned to the demo operations admin record inserted when `ensureSeeded()` runs on an empty database. |
+| `SEED_ADMIN_EMAIL` | Seed CLI | Optional (non-prod only) | `admin@demo.prodrivers.ng` | Internal | Demo-only admin email (`@demo.prodrivers.ng` or `.demo.ng`) inserted only when explicitly running `seed:development` or opted-in `seed:preview`. |
+| `VERCEL_ENV` | Server / Seed CLI | Platform-set on Vercel | `undefined` | Public | Vercel deployment environment (`production`, `preview`, `development`). Demo seeding refuses `production` and requires opt-in for `preview`. |
+| `ALLOW_PREVIEW_DEMO_SEED` | Seed CLI | Optional (Preview only) | `""` | Internal | Must be `"true"` to permit `npm run seed:preview` when `VERCEL_ENV=preview`. |
+| `SEED_TARGET_DB_NAME` | Seed CLI | Required for preview/remote | `""` | Internal | Must exactly match `SQL_DB_NAME` when seeding preview or non-local databases; production/live DB names are rejected. |
 | `PAYSTACK_SECRET_KEY` | Server | **Yes** (Required in `production`) | Unset (Dev-only `SANDBOX_UNCONFIGURED`) | Secret | Paystack secret key (`sk_live_...` or `sk_test_...`). Used for `/transaction/initialize`, `/transaction/verify`, `/refund`, and HMAC-SHA512 webhook verification. **Sandbox mode is disabled in `NODE_ENV=production` and whenever `PAYSTACK_SECRET_KEY` is set** (missing key in production returns `503`). |
 | `PAYSTACK_PUBLIC_KEY` | Server -> Client | Optional | `""` | Public | Exposed via `GET /api/config` (`paystackPublicKey`). |
 | `EMAIL_FROM` | Server | Recommended | `no-reply@prodrivers.ng` | Public | Sender address used for outbound password reset emails (`src/server/mailer.ts`). |
@@ -411,11 +414,13 @@ Never run blind `drizzle-kit push` against production without reviewing DDL chan
    ORDER BY table_name, ordinal_position;
    ```
 
-### 5.4 Database Seeding Behavior (Critical Production Guard)
+### 5.4 Database Seeding Behavior (Fail-Closed Non-Production Policy)
 
-- `server.ts` attaches middleware on `/api/*` that runs `ensureSeeded()` (`src/server/seed.ts`).
-- `ensureSeeded()` checks `SELECT count(*) FROM users`. If `0`, it inserts demo Lagos drivers, vehicles, demo customer bookings, reviews (`isDemo: true`), and `commission_rate_pct = '10'`.
-- **Production Warning:** Before opening a fresh production database to public `/api/*` traffic, either insert your initial production `ADMIN` user + `platform_settings` (`commission_rate_pct`) first so `users` count is `> 0`, or remove/gate the `/api` `ensureSeeded()` hook in `server.ts`. Running `npm run seed` manually executes the same idempotent seed script.
+- **No Automatic Seeding:** Neither `server.ts` startup nor any `/api/*` endpoint invokes seeding. Production API traffic, health checks, and deployments never populate demo records.
+- **Explicit Commands Only:**
+  - Development: `npm run seed:development` (requires `NODE_ENV=development` or `VERCEL_ENV=development`, refuses production and preview).
+  - Vercel Preview: `npm run seed:preview` (requires `VERCEL_ENV=preview`, `ALLOW_PREVIEW_DEMO_SEED=true`, and `SEED_TARGET_DB_NAME` matching `SQL_DB_NAME`).
+- **Fail-Closed & Non-Destructive:** Unrecognized environments, `NODE_ENV=production`, `VERCEL_ENV=production`, and database names/hosts matching `prod`/`production`/`live` are unconditionally refused. Seeding runs inside a single PostgreSQL transaction, skips existing records idempotently, and never overwrites or deletes real user accounts (`isDemo: false`).
 
 ---
 
@@ -618,7 +623,7 @@ SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE(MAX(id), 1)) FROM 
    # npx drizzle-kit push --config=src/db/drizzle.config.ts
    ```
 4. **Bootstrap initial admin & platform settings (clean production DBs):**
-   - Because `ensureSeeded()` seeds demo marketplace listings whenever `users` has 0 rows, insert your real production `ADMIN` user (or sign in once via Google with `ADMIN_EMAIL`) and set `platform_settings` (`commission_rate_pct`) **before** exposing public `/api/*` traffic—or run `npm run seed` explicitly if launching a staging/demo environment.
+   - Automatic demo seeding is completely removed from the server. Insert your initial `platform_settings` (`commission_rate_pct`) if needed (runtime defaults safely to `10`), and provision your real production `ADMIN` user via `ADMIN_EMAILS` (with verified Google Sign-In) or `POST /api/auth/admin-bootstrap` with `ADMIN_BOOTSTRAP_TOKEN`. Never run demo seed commands against production.
 5. **Run tests, type-check, and build frontend bundle:**
    ```bash
    npm test

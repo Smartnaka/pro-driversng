@@ -39,6 +39,8 @@ import {
 import {
   getOrCreateFirebaseUser,
   hashPassword,
+  isDemoEmailAddress,
+  isProductionRuntime,
   isSafeImageInput,
   requireAuth,
   requireRole,
@@ -92,13 +94,13 @@ import {
   type RentalOption,
   type ServiceType,
 } from './src/server/pricing.ts';
-import { ensureSeeded } from './src/server/seed.ts';
 
 dotenv.config();
 
 const paymentLifecycle = new PaymentLifecycleService(new DrizzlePaymentRepository());
 const loginAttemptService = new LoginAttemptService();
 const registerRateLimiter = new ResetRateLimiter();
+const adminBootstrapRateLimiter = new ResetRateLimiter();
 
 const passwordResetService = new PasswordResetService({
   repo: {
@@ -208,16 +210,6 @@ app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction)
   return next(err);
 });
 
-// Lazily seed demo Nigerian marketplace data on first API request
-app.use('/api', async (_req, _res, next) => {
-  try {
-    await ensureSeeded();
-  } catch (err) {
-    console.error('Lazy seed check error:', err);
-  }
-  next();
-});
-
 // ---------------- HEALTH & CONFIG ----------------
 
 app.get('/api/health', (_req, res) => {
@@ -309,6 +301,14 @@ app.post('/api/auth/register', async (req, res) => {
       });
     }
 
+    if (typeof role === 'string' && role.trim().toUpperCase() === 'ADMIN') {
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.FORBIDDEN,
+        message: 'Administrator accounts cannot be created via public registration.',
+        statusCode: 403,
+      });
+    }
+
     const allowedRoles = ['CUSTOMER', 'DRIVER', 'VEHICLE_OWNER'];
     const targetRole = allowedRoles.includes(role) ? role : 'CUSTOMER';
 
@@ -340,6 +340,7 @@ app.post('/api/auth/register', async (req, res) => {
           phone: trimmedPhone || null,
           passwordHash: hashPassword(rawPassword),
           role: targetRole,
+          isDemo: false,
         })
         .returning();
 
@@ -477,6 +478,18 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
+    if (
+      isProductionRuntime() &&
+      (fullUser.isDemo || isDemoEmailAddress(fullUser.email)) &&
+      fullUser.role === 'ADMIN'
+    ) {
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.FORBIDDEN,
+        message: 'Demo administrator accounts cannot be used in production.',
+        statusCode: 403,
+      });
+    }
+
     const token = signSessionToken({
       id: fullUser.id,
       uid: fullUser.uid,
@@ -519,6 +532,14 @@ app.post('/api/auth/firebase-sync', requireAuth, async (req: AuthRequest, res) =
   try {
     const requestedRole = req.body?.role;
     const authUser = req.authUser!;
+
+    if (typeof requestedRole === 'string' && requestedRole.trim().toUpperCase() === 'ADMIN') {
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.FORBIDDEN,
+        message: 'Administrator privileges cannot be assigned via profile sync.',
+        statusCode: 403,
+      });
+    }
 
     // Optionally initialize driver or owner profile if newly registering via Google with a role
     if (requestedRole === 'DRIVER' && authUser.role === 'CUSTOMER') {
@@ -591,6 +612,38 @@ app.post('/api/auth/firebase-sync', requireAuth, async (req: AuthRequest, res) =
 
 app.post('/api/auth/admin-bootstrap', requireAuth, async (req: AuthRequest, res) => {
   try {
+    const clientIp = getClientIp(req);
+    adminBootstrapRateLimiter.checkAndRecord({
+      key: `admin-bootstrap:ip:${clientIp}:user:${req.authUser!.id}`,
+      windowMs: 15 * 60 * 1000,
+      maxHits: 5,
+      message: 'Too many attempts. Please try again later.',
+    });
+
+    const [targetUser] = await db
+      .select({
+        id: users.id,
+        email: users.email,
+        isDemo: users.isDemo,
+        isActive: users.isActive,
+      })
+      .from(users)
+      .where(eq(users.id, req.authUser!.id))
+      .limit(1);
+
+    if (
+      !targetUser ||
+      !targetUser.isActive ||
+      targetUser.isDemo ||
+      isDemoEmailAddress(targetUser.email)
+    ) {
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.FORBIDDEN,
+        message: 'This account is not eligible for administrator provisioning.',
+        statusCode: 403,
+      });
+    }
+
     const providedToken = req.body?.bootstrapToken ?? req.headers['x-admin-bootstrap-token'];
     if (!verifyAdminBootstrapToken(providedToken)) {
       return sendAuthError(res, {
@@ -616,6 +669,14 @@ app.post('/api/auth/admin-bootstrap', requireAuth, async (req: AuthRequest, res)
 
     res.json({ token, user: authUser });
   } catch (err) {
+    if (err instanceof RateLimitError) {
+      return sendAuthError(res, {
+        code: err.code,
+        message: err.message,
+        statusCode: err.statusCode,
+        retryAfterSeconds: err.retryAfterSeconds,
+      });
+    }
     console.error('Admin bootstrap error:', err);
     return sendAuthError(res, {
       code: AUTH_ERROR_CODES.SERVER_ERROR,
@@ -3974,36 +4035,72 @@ app.patch(
 
 // ---------------- VITE / STATIC SERVING ----------------
 
-async function startServer() {
+let frontendMiddlewareConfigured = false;
+
+export async function startServer(options?: {
+  port?: number;
+  host?: string;
+}): Promise<http.Server> {
   validateProductionAuthConfig();
   const httpServer = http.createServer(app);
 
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        ws: { server: httpServer },
-      },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      const indexHtml = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexHtml)) {
-        res.sendFile(indexHtml);
-      } else {
-        res.status(404).send('Production build not found.');
-      }
-    });
+  if (!frontendMiddlewareConfigured) {
+    frontendMiddlewareConfigured = true;
+    if (!isProductionRuntime()) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          ws: { server: httpServer },
+        },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(__dirname, 'dist');
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        const indexHtml = path.join(distDir, 'index.html');
+        if (fs.existsSync(indexHtml)) {
+          res.sendFile(indexHtml);
+        } else {
+          res.status(404).send('Production build not found.');
+        }
+      });
+    }
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`ProDrivers server listening on http://0.0.0.0:${PORT}`);
+  const listenPort = options?.port ?? PORT;
+  const listenHost = options?.host ?? '0.0.0.0';
+
+  await new Promise<void>((resolve) => {
+    httpServer.listen(listenPort, listenHost, () => {
+      const address = httpServer.address();
+      const boundPort =
+        typeof address === 'object' && address ? address.port : listenPort;
+      console.log(`ProDrivers server listening on http://${listenHost}:${boundPort}`);
+      resolve();
+    });
   });
+
+  return httpServer;
 }
 
-startServer();
+export { app };
+export default app;
+
+const isDirectExecution = (() => {
+  try {
+    if (typeof process === 'undefined' || !process.argv[1]) return false;
+    return path.resolve(process.argv[1]) === path.resolve(__filename);
+  } catch {
+    return false;
+  }
+})();
+
+if (isDirectExecution) {
+  startServer().catch((err) => {
+    console.error('Server startup failed:', err);
+    process.exit(1);
+  });
+}

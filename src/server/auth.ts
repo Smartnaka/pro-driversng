@@ -10,9 +10,18 @@ const EPHEMERAL_DEV_SECRET = crypto.randomBytes(32).toString('hex');
 
 export const MIN_PRODUCTION_SESSION_SECRET_LENGTH = 32;
 
+export function isProductionRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.NODE_ENV === 'production' || env.VERCEL_ENV === 'production';
+}
+
+export function isDemoEmailAddress(email: string): boolean {
+  const normalized = email.trim().toLowerCase();
+  return normalized.endsWith('@demo.prodrivers.ng') || normalized.endsWith('.demo.ng');
+}
+
 export function getSessionSecret(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.AUTH_SESSION_SECRET?.trim() || '';
-  if (env.NODE_ENV === 'production') {
+  if (isProductionRuntime(env)) {
     if (configured.length < MIN_PRODUCTION_SESSION_SECRET_LENGTH) {
       throw new Error(
         `AUTH_SESSION_SECRET must be set to at least ${MIN_PRODUCTION_SESSION_SECRET_LENGTH} characters in production.`
@@ -212,8 +221,20 @@ export function resolveRoleAssignment(params: {
   existingRole?: string | null;
   requestedRole?: string;
   adminEmailsEnv?: string;
+  isDemo?: boolean;
+  env?: NodeJS.ProcessEnv;
 }): 'CUSTOMER' | 'DRIVER' | 'VEHICLE_OWNER' | 'ADMIN' {
+  const runtimeEnv = params.env ?? process.env;
+  const demoAccount = Boolean(params.isDemo) || isDemoEmailAddress(params.email);
+
+  if (demoAccount && isProductionRuntime(runtimeEnv)) {
+    return params.existingRole && params.existingRole !== 'ADMIN'
+      ? (params.existingRole as 'CUSTOMER' | 'DRIVER' | 'VEHICLE_OWNER')
+      : 'CUSTOMER';
+  }
+
   const allowlistedAdmin =
+    !demoAccount &&
     params.emailVerified &&
     isConfiguredAdminEmail(params.email, params.adminEmailsEnv);
 
@@ -252,10 +273,20 @@ export async function getOrCreateFirebaseUser(params: {
 
   if (existingByUid.length > 0) {
     const existing = existingByUid[0];
+    if (
+      isProductionRuntime() &&
+      (existing.isDemo || isDemoEmailAddress(existing.email)) &&
+      existing.role === 'ADMIN'
+    ) {
+      throw new EmailVerificationRequiredError(
+        'Demo administrator accounts cannot be used in production.'
+      );
+    }
     const nextRole = resolveRoleAssignment({
       email: normalizedEmail,
       emailVerified,
       existingRole: existing.role,
+      isDemo: existing.isDemo,
     });
     const [updated] = await db
       .update(users)
@@ -283,10 +314,20 @@ export async function getOrCreateFirebaseUser(params: {
     }
 
     const existing = existingByEmail[0];
+    if (
+      isProductionRuntime() &&
+      (existing.isDemo || isDemoEmailAddress(existing.email)) &&
+      existing.role === 'ADMIN'
+    ) {
+      throw new EmailVerificationRequiredError(
+        'Demo administrator accounts cannot be used in production.'
+      );
+    }
     const nextRole = resolveRoleAssignment({
       email: normalizedEmail,
       emailVerified,
       existingRole: existing.role,
+      isDemo: existing.isDemo,
     });
     const [updated] = await db
       .update(users)
@@ -305,6 +346,7 @@ export async function getOrCreateFirebaseUser(params: {
     email: normalizedEmail,
     emailVerified,
     requestedRole: params.requestedRole,
+    isDemo: false,
   });
 
   const [created] = await db
@@ -315,6 +357,7 @@ export async function getOrCreateFirebaseUser(params: {
       fullName: params.fullName || normalizedEmail.split('@')[0],
       avatarUrl: params.avatarUrl || null,
       role: assignedRole,
+      isDemo: false,
     })
     .onConflictDoUpdate({
       target: users.uid,
@@ -389,6 +432,13 @@ export async function resolveAuthUserWithStatus(
       return { status: 'UNAUTHORIZED' };
     }
     if (!rows[0].isActive) {
+      return { status: 'INACTIVE' };
+    }
+    if (
+      isProductionRuntime() &&
+      (rows[0].isDemo || isDemoEmailAddress(rows[0].email)) &&
+      rows[0].role === 'ADMIN'
+    ) {
       return { status: 'INACTIVE' };
     }
     return { status: 'OK', user: toAuthUser(rows[0]) };
