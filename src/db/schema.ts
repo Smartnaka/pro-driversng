@@ -1,6 +1,8 @@
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 import {
   boolean,
+  check,
+  index,
   integer,
   jsonb,
   numeric,
@@ -34,16 +36,124 @@ export const users = pgTable('users', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
-export const passwordResetTokens = pgTable('password_reset_tokens', {
-  id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id, { onDelete: 'cascade' })
-    .notNull(),
-  tokenHash: text('token_hash').notNull(),
-  expiresAt: timestamp('expires_at').notNull(),
-  usedAt: timestamp('used_at'),
-  createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+export const passwordResetTokens = pgTable(
+  'password_reset_tokens',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    tokenHash: text('token_hash').notNull(),
+    attemptCount: integer('attempt_count').notNull().default(0),
+    expiresAt: timestamp('expires_at').notNull(),
+    usedAt: timestamp('used_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_password_reset_tokens_user_created').on(table.userId, table.createdAt),
+    index('idx_password_reset_tokens_user_hash').on(table.userId, table.tokenHash),
+    index('idx_password_reset_tokens_expires_at').on(table.expiresAt),
+    check(
+      'chk_password_reset_tokens_attempt_count_non_negative',
+      sql`${table.attemptCount} >= 0`
+    ),
+  ]
+);
+
+export const rateLimitBuckets = pgTable(
+  'rate_limit_buckets',
+  {
+    key: text('key').primaryKey(),
+    hits: integer('hits').notNull().default(0),
+    timestamps: jsonb('timestamps').$type<number[]>().notNull().default([]),
+    windowStart: timestamp('window_start').notNull(),
+    lastHitAt: timestamp('last_hit_at').notNull(),
+    expiresAt: timestamp('expires_at').notNull(),
+  },
+  (table) => [
+    index('idx_rate_limit_buckets_expires_at').on(table.expiresAt),
+    check('chk_rate_limit_buckets_hits_non_negative', sql`${table.hits} >= 0`),
+  ]
+);
+
+export const userSessions = pgTable(
+  'user_sessions',
+  {
+    id: serial('id').primaryKey(),
+    sessionId: text('session_id').notNull().unique(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    tokenHash: text('token_hash').notNull().unique(),
+    authMethod: text('auth_method').notNull().default('PASSWORD'),
+    userAgent: text('user_agent'),
+    ipAddress: text('ip_address'),
+    expiresAt: timestamp('expires_at').notNull(),
+    idleExpiresAt: timestamp('idle_expires_at').notNull(),
+    rotatedFromId: integer('rotated_from_id'),
+    graceUntil: timestamp('grace_until'),
+    revokedAt: timestamp('revoked_at'),
+    revokedReason: text('revoked_reason'),
+    lastSeenAt: timestamp('last_seen_at').defaultNow().notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_user_sessions_user_id').on(table.userId),
+    index('idx_user_sessions_expires_at').on(table.expiresAt),
+  ]
+);
+
+export const adminBootstrapTokens = pgTable(
+  'admin_bootstrap_tokens',
+  {
+    id: serial('id').primaryKey(),
+    tokenHash: text('token_hash').notNull().unique(),
+    tokenPrefix: text('token_prefix').notNull(),
+    approvedEmail: text('approved_email'),
+    source: text('source').notNull().default('ENV_BOOTSTRAP'), // ENV_BOOTSTRAP | ONE_TIME_GRANT
+    createdByUserId: integer('created_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    usedByUserId: integer('used_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    usedAt: timestamp('used_at'),
+    revokedAt: timestamp('revoked_at'),
+    expiresAt: timestamp('expires_at').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_admin_bootstrap_tokens_used_at').on(table.usedAt),
+    index('idx_admin_bootstrap_tokens_approved_email').on(table.approvedEmail),
+  ]
+);
+
+export const adminAuditLogs = pgTable(
+  'admin_audit_logs',
+  {
+    id: serial('id').primaryKey(),
+    eventType: text('event_type').notNull(), // BOOTSTRAP_SUCCEEDED | BOOTSTRAP_REJECTED | BOOTSTRAP_DEACTIVATED | ADMIN_ROLE_CHANGED
+    outcome: text('outcome').notNull(), // ALLOWED | DENIED
+    actorUserId: integer('actor_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    actorEmail: text('actor_email'),
+    targetUserId: integer('target_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    targetEmail: text('target_email'),
+    tokenFingerprint: text('token_fingerprint'),
+    reason: text('reason').notNull(),
+    ipAddress: text('ip_address'),
+    userAgent: text('user_agent'),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_admin_audit_logs_event_created').on(table.eventType, table.createdAt),
+    index('idx_admin_audit_logs_actor').on(table.actorUserId, table.createdAt),
+  ]
+);
 
 export const driverProfiles = pgTable('driver_profiles', {
   id: serial('id').primaryKey(),
@@ -141,48 +251,93 @@ export const vehicleImages = pgTable('vehicle_images', {
   sortOrder: integer('sort_order').notNull().default(0),
 });
 
-export const availabilityBlocks = pgTable('availability_blocks', {
-  id: serial('id').primaryKey(),
-  targetType: text('target_type').notNull(), // DRIVER | VEHICLE
-  targetId: integer('target_id').notNull(),
-  startDate: timestamp('start_date').notNull(),
-  endDate: timestamp('end_date').notNull(),
-  reason: text('reason').notNull().default('UNAVAILABLE'),
-  createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+export const availabilityBlocks = pgTable(
+  'availability_blocks',
+  {
+    id: serial('id').primaryKey(),
+    targetType: text('target_type').notNull(), // DRIVER | VEHICLE
+    targetId: integer('target_id').notNull(),
+    startDate: timestamp('start_date').notNull(),
+    endDate: timestamp('end_date').notNull(),
+    reason: text('reason').notNull().default('UNAVAILABLE'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_availability_blocks_target_window').on(
+      table.targetType,
+      table.targetId,
+      table.startDate,
+      table.endDate
+    ),
+    check('chk_availability_blocks_window', sql`${table.endDate} > ${table.startDate}`),
+    check(
+      'chk_availability_blocks_target_type',
+      sql`${table.targetType} IN ('DRIVER', 'VEHICLE')`
+    ),
+  ]
+);
 
-export const bookings = pgTable('bookings', {
-  id: serial('id').primaryKey(),
-  bookingCode: text('booking_code').notNull().unique(),
-  customerId: integer('customer_id')
-    .references(() => users.id)
-    .notNull(),
-  driverId: integer('driver_id').references(() => driverProfiles.id),
-  vehicleId: integer('vehicle_id').references(() => vehicles.id),
-  serviceType: text('service_type').notNull(), // DRIVER_HIRE | CAR_RENTAL | CHAUFFEUR_CAR | AIRPORT_TRANSFER | CORPORATE | INTERCITY | EVENT
-  rentalOption: text('rental_option').notNull().default('CHAUFFEUR'), // SELF_DRIVE | CHAUFFEUR | DRIVER_ONLY
-  durationUnit: text('duration_unit').notNull(), // HOURLY | DAILY | WEEKLY | MONTHLY
-  durationCount: integer('duration_count').notNull(),
-  startDate: timestamp('start_date').notNull(),
-  endDate: timestamp('end_date').notNull(),
-  pickupLocation: text('pickup_location').notNull(),
-  destination: text('destination'),
-  customerName: text('customer_name').notNull(),
-  customerPhone: text('customer_phone').notNull(),
-  customerEmail: text('customer_email').notNull(),
-  notes: text('notes'),
-  subtotalNgn: integer('subtotal_ngn').notNull(),
-  platformFeeNgn: integer('platform_fee_ngn').notNull(),
-  totalAmountNgn: integer('total_amount_ngn').notNull(),
-  status: text('status').notNull().default('AWAITING_PAYMENT'), // PENDING | AWAITING_PAYMENT | CONFIRMED | IN_PROGRESS | COMPLETED | CANCELLED | REFUNDED
-  driverDecision: text('driver_decision').default('PENDING'), // PENDING | ACCEPTED | REJECTED
-  ownerDecision: text('owner_decision').default('PENDING'), // PENDING | ACCEPTED | REJECTED
-  disputeStatus: text('dispute_status').default('NONE'), // NONE | OPEN | RESOLVED
-  disputeReason: text('dispute_reason'),
-  isDemo: boolean('is_demo').notNull().default(false),
-  createdAt: timestamp('created_at').defaultNow().notNull(),
-  updatedAt: timestamp('updated_at').defaultNow().notNull(),
-});
+export const bookings = pgTable(
+  'bookings',
+  {
+    id: serial('id').primaryKey(),
+    bookingCode: text('booking_code').notNull().unique(),
+    customerId: integer('customer_id')
+      .references(() => users.id)
+      .notNull(),
+    driverId: integer('driver_id').references(() => driverProfiles.id),
+    vehicleId: integer('vehicle_id').references(() => vehicles.id),
+    serviceType: text('service_type').notNull(), // DRIVER_HIRE | CAR_RENTAL | CHAUFFEUR_CAR | AIRPORT_TRANSFER | CORPORATE | INTERCITY | EVENT
+    rentalOption: text('rental_option').notNull().default('CHAUFFEUR'), // SELF_DRIVE | CHAUFFEUR | DRIVER_ONLY
+    durationUnit: text('duration_unit').notNull(), // HOURLY | DAILY | WEEKLY | MONTHLY
+    durationCount: integer('duration_count').notNull(),
+    startDate: timestamp('start_date').notNull(),
+    endDate: timestamp('end_date').notNull(),
+    pickupLocation: text('pickup_location').notNull(),
+    destination: text('destination'),
+    customerName: text('customer_name').notNull(),
+    customerPhone: text('customer_phone').notNull(),
+    customerEmail: text('customer_email').notNull(),
+    notes: text('notes'),
+    subtotalNgn: integer('subtotal_ngn').notNull(),
+    platformFeeNgn: integer('platform_fee_ngn').notNull(),
+    totalAmountNgn: integer('total_amount_ngn').notNull(),
+    status: text('status').notNull().default('AWAITING_PAYMENT'), // PENDING | AWAITING_PAYMENT | CONFIRMED | IN_PROGRESS | COMPLETED | CANCELLED | REFUNDED
+    driverDecision: text('driver_decision').default('PENDING'), // PENDING | ACCEPTED | REJECTED
+    ownerDecision: text('owner_decision').default('PENDING'), // PENDING | ACCEPTED | REJECTED
+    disputeStatus: text('dispute_status').default('NONE'), // NONE | OPEN | RESOLVED
+    disputeReason: text('dispute_reason'),
+    isDemo: boolean('is_demo').notNull().default(false),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_bookings_driver_window').on(
+      table.driverId,
+      table.startDate,
+      table.endDate
+    ),
+    index('idx_bookings_vehicle_window').on(
+      table.vehicleId,
+      table.startDate,
+      table.endDate
+    ),
+    index('idx_bookings_customer_created').on(table.customerId, table.createdAt),
+    check('chk_bookings_date_order', sql`${table.endDate} > ${table.startDate}`),
+    check(
+      'chk_bookings_duration_bounds',
+      sql`${table.durationCount} >= 1 AND ${table.durationCount} <= 365`
+    ),
+    check(
+      'chk_bookings_resource_required',
+      sql`${table.driverId} IS NOT NULL OR ${table.vehicleId} IS NOT NULL`
+    ),
+    check(
+      'chk_bookings_status_valid',
+      sql`${table.status} IN ('PENDING', 'AWAITING_PAYMENT', 'CONFIRMED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'REFUNDED')`
+    ),
+  ]
+);
 
 export const bookingStatusLogs = pgTable('booking_status_logs', {
   id: serial('id').primaryKey(),

@@ -5,6 +5,29 @@ import { db } from '../db/index.ts';
 import { users } from '../db/schema.ts';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import { AUTH_ERROR_CODES, sendAuthError } from './auth-errors.ts';
+import {
+  clearSessionCookieOnResponse,
+  getSessionCookieFromRequest,
+  ServerSessionService,
+  SESSION_COOKIE_NAME,
+  setSessionCookieOnResponse,
+  verifyCookieCsrfProtection,
+  type SessionAuthMethod,
+  type SessionRepository,
+  type UserSessionRecord,
+} from './sessions.ts';
+
+export {
+  clearSessionCookieOnResponse,
+  getSessionCookieFromRequest,
+  ServerSessionService,
+  SESSION_COOKIE_NAME,
+  setSessionCookieOnResponse,
+  verifyCookieCsrfProtection,
+  type SessionAuthMethod,
+  type SessionRepository,
+  type UserSessionRecord,
+};
 
 const EPHEMERAL_DEV_SECRET = crypto.randomBytes(32).toString('hex');
 
@@ -38,6 +61,22 @@ export function validateProductionAuthConfig(
   getSessionSecret(env);
 }
 
+export const sessionService = new ServerSessionService({
+  getHmacSecret: () => getSessionSecret(),
+});
+
+export const MIN_ADMIN_BOOTSTRAP_TOKEN_LENGTH = 32;
+
+const WEAK_BOOTSTRAP_TOKEN_PATTERNS = [
+  /^changeme/i,
+  /^replace[_-]?me/i,
+  /^placeholder/i,
+  /^admin[_-]?bootstrap/i,
+  /^your[_-]?token/i,
+  /^test[_-]?token/i,
+  /^(.)\1+$/,
+];
+
 export function parseAdminEmails(
   rawValue: string | undefined = process.env.ADMIN_EMAILS
 ): Set<string> {
@@ -60,16 +99,91 @@ export function isConfiguredAdminEmail(
   return parseAdminEmails(rawAdminEmails).has(normalized);
 }
 
-export function verifyAdminBootstrapToken(
-  providedToken: unknown,
+export function parseApprovedBootstrapEmails(
+  env: NodeJS.ProcessEnv = process.env
+): Set<string> {
+  const dedicated = env.ADMIN_BOOTSTRAP_EMAILS?.trim();
+  const raw = dedicated ? dedicated : env.ADMIN_EMAILS;
+  const parsed = parseAdminEmails(raw);
+  const filtered = new Set<string>();
+  for (const email of parsed) {
+    if (!isDemoEmailAddress(email)) {
+      filtered.add(email);
+    }
+  }
+  return filtered;
+}
+
+export function isApprovedBootstrapIdentity(
+  email: unknown,
   env: NodeJS.ProcessEnv = process.env
 ): boolean {
+  if (typeof email !== 'string') return false;
+  const normalized = email.trim().toLowerCase();
+  if (!normalized || isDemoEmailAddress(normalized)) {
+    return false;
+  }
+  return parseApprovedBootstrapEmails(env).has(normalized);
+}
+
+export interface VerifyAdminBootstrapTokenOptions {
+  env?: NodeJS.ProcessEnv;
+  email?: string;
+  isDemo?: boolean;
+  requireApprovedEmail?: boolean;
+}
+
+function isVerifyBootstrapOptions(
+  arg: NodeJS.ProcessEnv | VerifyAdminBootstrapTokenOptions
+): arg is VerifyAdminBootstrapTokenOptions {
+  return (
+    'env' in arg ||
+    'email' in arg ||
+    'isDemo' in arg ||
+    'requireApprovedEmail' in arg
+  );
+}
+
+export function isStrongAdminBootstrapSecret(secret: string): boolean {
+  const trimmed = secret.trim();
+  if (trimmed.length < MIN_ADMIN_BOOTSTRAP_TOKEN_LENGTH) {
+    return false;
+  }
+  return !WEAK_BOOTSTRAP_TOKEN_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+export function verifyAdminBootstrapToken(
+  providedToken: unknown,
+  envOrOptions: NodeJS.ProcessEnv | VerifyAdminBootstrapTokenOptions = process.env
+): boolean {
+  const options: VerifyAdminBootstrapTokenOptions = isVerifyBootstrapOptions(envOrOptions)
+    ? envOrOptions
+    : { env: envOrOptions, requireApprovedEmail: false };
+
+  const env = options.env ?? process.env;
+  if (env.ADMIN_BOOTSTRAP_ENABLED?.trim().toLowerCase() === 'false') {
+    return false;
+  }
+
+  if (options.isDemo) {
+    return false;
+  }
+
+  const requireApproved = options.requireApprovedEmail ?? options.email !== undefined;
+  if (requireApproved) {
+    if (!isApprovedBootstrapIdentity(options.email, env)) {
+      return false;
+    }
+  }
+
   const configured = env.ADMIN_BOOTSTRAP_TOKEN?.trim() || '';
-  if (configured.length < 24 || typeof providedToken !== 'string') {
+  if (!isStrongAdminBootstrapSecret(configured) || typeof providedToken !== 'string') {
     return false;
   }
   const provided = providedToken.trim();
-  if (!provided) return false;
+  if (!isStrongAdminBootstrapSecret(provided)) {
+    return false;
+  }
 
   const expectedDigest = crypto.createHash('sha256').update(configured).digest();
   const actualDigest = crypto.createHash('sha256').update(provided).digest();
@@ -119,6 +233,8 @@ export function isSafeImageInput(val: unknown): val is string {
 
 export interface AuthRequest extends Request {
   authUser?: AuthUser;
+  authSession?: UserSessionRecord;
+  authMethod?: 'cookie' | 'bearer';
 }
 
 export function hashPassword(password: string): string {
@@ -482,52 +598,167 @@ export async function resolveAuthUserFromHeader(
   return result.status === 'OK' ? result.user : null;
 }
 
-export async function requireAuth(
-  req: AuthRequest,
-  res: Response,
-  next: NextFunction
-) {
-  try {
-    const result = await resolveAuthUserWithStatus(req.headers.authorization);
-    if (result.status === 'SESSION_EXPIRED') {
-      return sendAuthError(res, {
-        code: AUTH_ERROR_CODES.SESSION_EXPIRED,
-        message: 'Your session has expired. Please sign in again.',
-        statusCode: 401,
-      });
+export type RequestAuthResult =
+  | {
+      status: 'OK';
+      user: AuthUser;
+      session?: UserSessionRecord;
+      authMethod: 'cookie' | 'bearer';
+      rotatedCookieToken?: string;
     }
-    if (result.status === 'INACTIVE') {
-      return sendAuthError(res, {
-        code: AUTH_ERROR_CODES.FORBIDDEN,
-        message: 'This account has been deactivated.',
-        statusCode: 403,
-      });
+  | {
+      status: 'SESSION_EXPIRED' | 'REVOKED' | 'INACTIVE' | 'UNAUTHORIZED' | 'CSRF_FAILED';
+      clearCookie?: boolean;
     }
-    if (result.status === 'UNVERIFIED_EMAIL') {
-      return sendAuthError(res, {
-        code: AUTH_ERROR_CODES.FORBIDDEN,
-        message: result.message,
-        statusCode: 403,
-      });
+  | { status: 'UNVERIFIED_EMAIL'; message: string; clearCookie?: boolean };
+
+export async function resolveRequestAuth(
+  req: Request,
+  options?: { sessionSvc?: ServerSessionService; allowBearerFallback?: boolean }
+): Promise<RequestAuthResult> {
+  const sessionSvc = options?.sessionSvc ?? sessionService;
+  const rawCookie = getSessionCookieFromRequest(req);
+  const authHeader = req.headers.authorization;
+  const hasBearer = Boolean(authHeader && authHeader.startsWith('Bearer '));
+
+  if (rawCookie) {
+    if (!hasBearer && !verifyCookieCsrfProtection(req)) {
+      return { status: 'CSRF_FAILED' };
     }
-    if (result.status !== 'OK') {
+
+    const sessionResult = await sessionSvc.validateSession(rawCookie, {
+      rotateIfDue: true,
+      userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+      ipAddress: req.ip ?? req.socket?.remoteAddress ?? null,
+    });
+
+    if (sessionResult.status === 'VALID') {
+      const userRow = sessionResult.user;
+      if (
+        isProductionRuntime() &&
+        (userRow.isDemo || isDemoEmailAddress(userRow.email)) &&
+        userRow.role === 'ADMIN'
+      ) {
+        return { status: 'INACTIVE', clearCookie: true };
+      }
+      return {
+        status: 'OK',
+        user: toAuthUser(userRow),
+        session: sessionResult.session,
+        authMethod: 'cookie',
+        rotatedCookieToken: sessionResult.rotatedCookieToken,
+      };
+    }
+
+    if (!hasBearer || options?.allowBearerFallback === false) {
+      if (sessionResult.status === 'EXPIRED') {
+        return { status: 'SESSION_EXPIRED', clearCookie: true };
+      }
+      if (sessionResult.status === 'REVOKED') {
+        return { status: 'REVOKED', clearCookie: true };
+      }
+      if (sessionResult.status === 'INACTIVE') {
+        return { status: 'INACTIVE', clearCookie: true };
+      }
+      return { status: 'UNAUTHORIZED', clearCookie: true };
+    }
+  }
+
+  if (!hasBearer) {
+    return { status: 'UNAUTHORIZED' };
+  }
+
+  const bearerResult = await resolveAuthUserWithStatus(authHeader);
+  if (bearerResult.status === 'OK') {
+    return {
+      status: 'OK',
+      user: bearerResult.user,
+      authMethod: 'bearer',
+    };
+  }
+  return bearerResult;
+}
+
+export function createRequireAuthMiddleware(options?: {
+  sessionSvc?: ServerSessionService;
+}) {
+  return async (req: AuthRequest, res: Response, next: NextFunction) => {
+    try {
+      const result = await resolveRequestAuth(req, {
+        sessionSvc: options?.sessionSvc,
+      });
+
+      if (result.status !== 'OK' && 'clearCookie' in result && result.clearCookie) {
+        clearSessionCookieOnResponse(res, req, {
+          isProduction: isProductionRuntime(),
+        });
+      }
+
+      if (result.status === 'CSRF_FAILED') {
+        return sendAuthError(res, {
+          code: AUTH_ERROR_CODES.FORBIDDEN,
+          message: 'Cross-site request rejected. Refresh the page and try again.',
+          statusCode: 403,
+        });
+      }
+      if (result.status === 'SESSION_EXPIRED') {
+        return sendAuthError(res, {
+          code: AUTH_ERROR_CODES.SESSION_EXPIRED,
+          message: 'Your session has expired. Please sign in again.',
+          statusCode: 401,
+        });
+      }
+      if (result.status === 'REVOKED') {
+        return sendAuthError(res, {
+          code: AUTH_ERROR_CODES.UNAUTHORIZED,
+          message: 'Your session is no longer valid. Please sign in again.',
+          statusCode: 401,
+        });
+      }
+      if (result.status === 'INACTIVE') {
+        return sendAuthError(res, {
+          code: AUTH_ERROR_CODES.FORBIDDEN,
+          message: 'This account has been deactivated.',
+          statusCode: 403,
+        });
+      }
+      if (result.status === 'UNVERIFIED_EMAIL') {
+        return sendAuthError(res, {
+          code: AUTH_ERROR_CODES.FORBIDDEN,
+          message: result.message,
+          statusCode: 403,
+        });
+      }
+      if (result.status !== 'OK') {
+        return sendAuthError(res, {
+          code: AUTH_ERROR_CODES.UNAUTHORIZED,
+          message: 'Authentication required. Please sign in.',
+          statusCode: 401,
+        });
+      }
+
+      if (result.rotatedCookieToken) {
+        setSessionCookieOnResponse(res, req, result.rotatedCookieToken, {
+          isProduction: isProductionRuntime(),
+        });
+      }
+
+      req.authUser = result.user;
+      req.authSession = result.session;
+      req.authMethod = result.authMethod;
+      next();
+    } catch (err) {
+      console.error('Auth verification failed:', err);
       return sendAuthError(res, {
         code: AUTH_ERROR_CODES.UNAUTHORIZED,
-        message: 'Authentication required. Please sign in.',
+        message: 'Authentication could not be verified. Please sign in again.',
         statusCode: 401,
       });
     }
-    req.authUser = result.user;
-    next();
-  } catch (err) {
-    console.error('Auth verification failed:', err);
-    return sendAuthError(res, {
-      code: AUTH_ERROR_CODES.UNAUTHORIZED,
-      message: 'Authentication could not be verified. Please sign in again.',
-      statusCode: 401,
-    });
-  }
+  };
 }
+
+export const requireAuth = createRequireAuthMiddleware();
 
 export function requireRole(...roles: AuthUser['role'][]) {
   return (req: AuthRequest, res: Response, next: NextFunction) => {

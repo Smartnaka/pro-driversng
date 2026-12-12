@@ -33,6 +33,7 @@ import {
   type ResetTokenRecord,
   type ResetUserRecord,
 } from '../src/server/password-reset.ts';
+import { InMemoryRateLimitStore } from '../src/server/rate-limit.ts';
 
 class InMemoryResetRepository implements PasswordResetRepository {
   users = new Map<string, ResetUserRecord & { passwordHash: string }>();
@@ -58,8 +59,7 @@ class InMemoryResetRepository implements PasswordResetRepository {
     };
   }
 
-  async invalidateUnusedTokensForUser(userId: number): Promise<void> {
-    const now = new Date();
+  async invalidateUnusedTokensForUser(userId: number, now: Date = new Date()): Promise<void> {
     for (const token of this.tokens) {
       if (token.userId === userId && token.usedAt === null) {
         token.usedAt = now;
@@ -76,6 +76,7 @@ class InMemoryResetRepository implements PasswordResetRepository {
       id: this.nextTokenId++,
       userId: params.userId,
       tokenHash: params.tokenHash,
+      attemptCount: 0,
       expiresAt: params.expiresAt,
       usedAt: null,
       createdAt: new Date(),
@@ -94,22 +95,60 @@ class InMemoryResetRepository implements PasswordResetRepository {
     return matching[0] ? { ...matching[0] } : null;
   }
 
+  async recordFailedAttemptForUser(params: {
+    userId: number;
+    maxAttempts: number;
+    now?: Date;
+  }): Promise<{ attempts: number; invalidated: boolean }> {
+    const now = params.now ?? new Date();
+    let maxSeen = 0;
+    let invalidated = false;
+    for (const token of this.tokens) {
+      if (
+        token.userId === params.userId &&
+        token.usedAt === null &&
+        token.expiresAt.getTime() > now.getTime()
+      ) {
+        token.attemptCount = (token.attemptCount ?? 0) + 1;
+        if (token.attemptCount >= params.maxAttempts) {
+          token.usedAt = now;
+          invalidated = true;
+        }
+        if (token.attemptCount > maxSeen) maxSeen = token.attemptCount;
+      }
+    }
+    return { attempts: maxSeen, invalidated };
+  }
+
   async consumeTokenAndUpdatePassword(params: {
     userId: number;
     tokenId: number;
     passwordHash: string;
-  }): Promise<void> {
+    now?: Date;
+    maxAttempts?: number;
+  }): Promise<boolean> {
+    const now = params.now ?? new Date();
+    const maxAttempts = params.maxAttempts ?? 5;
+    const target = this.tokens.find(
+      (t) =>
+        t.id === params.tokenId &&
+        t.userId === params.userId &&
+        t.usedAt === null &&
+        t.expiresAt.getTime() > now.getTime() &&
+        (t.attemptCount ?? 0) < maxAttempts
+    );
+    if (!target) return false;
     for (const u of this.users.values()) {
       if (u.id === params.userId) {
         u.passwordHash = params.passwordHash;
       }
     }
-    const now = new Date();
     for (const t of this.tokens) {
       if (t.userId === params.userId || t.id === params.tokenId) {
         t.usedAt = now;
       }
     }
+    return true;
   }
 }
 
@@ -132,7 +171,10 @@ test('Password reset never discloses codes, rotates tokens, and authenticates co
   });
   const mailer = new MemoryMailTransport();
   let fakeNow = 1_700_000_000_000;
-  const limiter = new ResetRateLimiter({ nowFn: () => fakeNow });
+  const limiter = new ResetRateLimiter({
+    store: new InMemoryRateLimitStore(),
+    nowFn: () => fakeNow,
+  });
 
   const service = new PasswordResetService({
     repo,
@@ -159,7 +201,7 @@ test('Password reset never discloses codes, rotates tokens, and authenticates co
   assert.equal('previewCode' in realRes1, false);
   assert.equal(mailer.sent.length, 1);
   const firstCode = mailer.sent[0].resetCode;
-  assert.match(firstCode, /^[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/);
+  assert.match(firstCode, /^[0-9A-F]{4}(?:-[0-9A-F]{4}){7}$/);
   assert.equal(repo.tokens[0].tokenHash, hashResetCode(firstCode));
   assert.notEqual(repo.tokens[0].tokenHash, firstCode);
 
@@ -220,7 +262,10 @@ test('Password reset throttling enforces per-email cooldown/window, IP floods, a
   });
   const mailer = new MemoryMailTransport();
   let fakeNow = 1_700_000_000_000;
-  const limiter = new ResetRateLimiter({ nowFn: () => fakeNow });
+  const limiter = new ResetRateLimiter({
+    store: new InMemoryRateLimitStore(),
+    nowFn: () => fakeNow,
+  });
 
   const service = new PasswordResetService({
     repo,
@@ -501,6 +546,7 @@ test('HTTP security integration: 429 Retry-After headers and RBAC document binar
     repo,
     mailer,
     hashPasswordFn: (pw) => `hashed:${pw}`,
+    limiter: new ResetRateLimiter({ store: new InMemoryRateLimitStore() }),
   });
 
   const pngBytes = Buffer.concat([

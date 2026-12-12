@@ -33,9 +33,9 @@ export interface PricingQuoteResult {
   breakdown: { label: string; amountNgn: number }[];
 }
 
-export async function getCommissionRatePct(): Promise<number> {
+export async function getCommissionRatePct(txDb: typeof db = db): Promise<number> {
   try {
-    const rows = await db
+    const rows = await txDb
       .select()
       .from(platformSettings)
       .where(eq(platformSettings.key, 'commission_rate_pct'))
@@ -87,7 +87,15 @@ export async function calculateBookingPricing(
   input: PricingQuoteInput,
   txDb: typeof db = db
 ): Promise<PricingQuoteResult> {
-  const count = Math.max(1, Math.min(365, Math.floor(input.durationCount)));
+  if (
+    !Number.isFinite(input.durationCount) ||
+    !Number.isInteger(input.durationCount) ||
+    input.durationCount < 1 ||
+    input.durationCount > 365
+  ) {
+    throw new Error('Duration count must be a whole number between 1 and 365.');
+  }
+  const count = input.durationCount;
   const breakdown: { label: string; amountNgn: number }[] = [];
 
   let driverFeeNgn = 0;
@@ -179,7 +187,7 @@ export async function calculateBookingPricing(
   }
 
   const subtotalNgn = driverFeeNgn + vehicleFeeNgn + serviceSurchargeNgn;
-  const commissionRatePct = await getCommissionRatePct();
+  const commissionRatePct = await getCommissionRatePct(txDb);
   const platformFeeNgn = Math.round((subtotalNgn * commissionRatePct) / 100);
   const totalAmountNgn = subtotalNgn + platformFeeNgn;
 

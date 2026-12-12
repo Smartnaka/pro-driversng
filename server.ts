@@ -11,9 +11,12 @@ import {
   count,
   desc,
   eq,
+  gt,
   gte,
   ilike,
   inArray,
+  isNull,
+  lt,
   lte,
   or,
   sql,
@@ -26,35 +29,52 @@ import {
   driverDocuments,
   driverProfiles,
   notifications,
-  passwordResetTokens,
   payments,
   platformSettings,
   reviews,
   transactions,
   users,
+  userSessions,
   vehicleImages,
   vehicleOwners,
   vehicles,
 } from './src/db/schema.ts';
 import {
+  clearSessionCookieOnResponse,
   getOrCreateFirebaseUser,
+  getSessionCookieFromRequest,
   hashPassword,
   isDemoEmailAddress,
   isProductionRuntime,
   isSafeImageInput,
   requireAuth,
   requireRole,
-  signSessionToken,
+  sessionService,
+  setSessionCookieOnResponse,
   toAuthUser,
   validateProductionAuthConfig,
-  verifyAdminBootstrapToken,
+  verifyCookieCsrfProtection,
   verifyPassword,
   type AuthRequest,
 } from './src/server/auth.ts';
 import {
+  AdminBootstrapService,
+  DrizzleAdminBootstrapRepository,
+} from './src/server/admin-bootstrap.ts';
+import {
+  ACTIVE_BOOKING_STATUSES,
+  assertValidBookingTransition,
+  BookingConflictError,
+  BookingServiceError,
+  BookingValidationError,
   checkAvailabilityConflicts,
   createNotification,
   createTransactionalBooking,
+  DISPUTE_STATUSES,
+  isActiveBookingStatus,
+  isValidBookingStatus,
+  mapPostgresBookingError,
+  validateAvailabilityBlockDates,
 } from './src/server/bookings.ts';
 import {
   canAccessDriverDocument,
@@ -75,11 +95,15 @@ import {
 import { LoginAttemptService } from './src/server/login.ts';
 import { EnvMailTransport } from './src/server/mailer.ts';
 import {
+  DrizzlePasswordResetRepository,
   PasswordResetService,
-  RateLimitError,
-  ResetRateLimiter,
   ResetValidationError,
 } from './src/server/password-reset.ts';
+import {
+  createPostgresRateLimiter,
+  createRateLimitMiddleware,
+  RateLimitError,
+} from './src/server/rate-limit.ts';
 import { PaymentLifecycleService } from './src/server/payment-lifecycle.ts';
 import { DrizzlePaymentRepository } from './src/server/payment-repository.ts';
 import {
@@ -98,76 +122,32 @@ import {
 dotenv.config();
 
 const paymentLifecycle = new PaymentLifecycleService(new DrizzlePaymentRepository());
-const loginAttemptService = new LoginAttemptService();
-const registerRateLimiter = new ResetRateLimiter();
-const adminBootstrapRateLimiter = new ResetRateLimiter();
+const loginAttemptService = new LoginAttemptService(
+  createPostgresRateLimiter({ keyPrefix: 'auth:login' })
+);
+const registerRateLimiter = createPostgresRateLimiter({ keyPrefix: 'auth:register' });
+const adminBootstrapRateLimiter = createPostgresRateLimiter({
+  keyPrefix: 'auth:admin-bootstrap',
+});
+const firebaseSyncRateLimiter = createPostgresRateLimiter({
+  keyPrefix: 'auth:firebase-sync',
+});
+const accountActionRateLimiter = createPostgresRateLimiter({
+  keyPrefix: 'auth:account',
+});
+const adminApiRateLimiter = createPostgresRateLimiter({
+  keyPrefix: 'admin:api',
+});
+const adminBootstrapService = new AdminBootstrapService({
+  repo: new DrizzleAdminBootstrapRepository(db),
+});
 
 const passwordResetService = new PasswordResetService({
-  repo: {
-    async findUserByEmail(email: string) {
-      const [row] = await db
-        .select({
-          id: users.id,
-          email: users.email,
-          fullName: users.fullName,
-          isActive: users.isActive,
-        })
-        .from(users)
-        .where(eq(users.email, email))
-        .limit(1);
-      return row ?? null;
-    },
-    async invalidateUnusedTokensForUser(userId: number) {
-      await db
-        .update(passwordResetTokens)
-        .set({ usedAt: new Date() })
-        .where(
-          and(
-            eq(passwordResetTokens.userId, userId),
-            sql`${passwordResetTokens.usedAt} IS NULL`
-          )
-        );
-    },
-    async insertResetToken({ userId, tokenHash, expiresAt }) {
-      const [inserted] = await db
-        .insert(passwordResetTokens)
-        .values({ userId, tokenHash, expiresAt })
-        .returning();
-      return inserted;
-    },
-    async findLatestTokenForUser(userId: number, tokenHash: string) {
-      const [row] = await db
-        .select()
-        .from(passwordResetTokens)
-        .where(
-          and(
-            eq(passwordResetTokens.userId, userId),
-            eq(passwordResetTokens.tokenHash, tokenHash)
-          )
-        )
-        .orderBy(desc(passwordResetTokens.createdAt))
-        .limit(1);
-      return row ?? null;
-    },
-    async consumeTokenAndUpdatePassword({ userId, tokenId, passwordHash }) {
-      await db.transaction(async (tx) => {
-        await tx
-          .update(users)
-          .set({ passwordHash })
-          .where(eq(users.id, userId));
-        await tx
-          .update(passwordResetTokens)
-          .set({ usedAt: new Date() })
-          .where(eq(passwordResetTokens.userId, userId));
-        await tx
-          .update(passwordResetTokens)
-          .set({ usedAt: new Date() })
-          .where(eq(passwordResetTokens.id, tokenId));
-      });
-    },
-  },
+  limiter: createPostgresRateLimiter({ keyPrefix: 'auth:pwreset' }),
+  repo: new DrizzlePasswordResetRepository(db),
   mailer: new EnvMailTransport(),
   hashPasswordFn: hashPassword,
+  minResponseMs: 60,
 });
 
 function getClientIp(req: Request): string {
@@ -233,7 +213,7 @@ app.get('/api/config', async (_req, res) => {
 app.post('/api/auth/register', async (req, res) => {
   try {
     const clientIp = getClientIp(req);
-    registerRateLimiter.checkAndRecord({
+    await registerRateLimiter.checkAndRecord({
       key: `register:ip:${clientIp}`,
       windowMs: 15 * 60 * 1000,
       maxHits: 12,
@@ -396,15 +376,21 @@ app.post('/api/auth/register', async (req, res) => {
       return user;
     });
 
-    const token = signSessionToken({
-      id: createdUser.id,
-      uid: createdUser.uid,
-      email: createdUser.email,
-      role: createdUser.role,
+    const { cookieToken } = await sessionService.createSession({
+      userId: createdUser.id,
+      authMethod: 'PASSWORD',
+      userAgent:
+        typeof req.headers['user-agent'] === 'string'
+          ? req.headers['user-agent']
+          : null,
+      ipAddress: getClientIp(req),
+    });
+
+    setSessionCookieOnResponse(res, req, cookieToken, {
+      isProduction: isProductionRuntime(),
     });
 
     res.status(201).json({
-      token,
       user: toAuthUser(createdUser),
     });
   } catch (err: unknown) {
@@ -490,15 +476,28 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
-    const token = signSessionToken({
-      id: fullUser.id,
-      uid: fullUser.uid,
-      email: fullUser.email,
-      role: fullUser.role,
+    const existingCookie = getSessionCookieFromRequest(req);
+    if (existingCookie) {
+      await sessionService
+        .revokeSessionByCookie(existingCookie, 'REPLACED_BY_LOGIN')
+        .catch(() => false);
+    }
+
+    const { cookieToken } = await sessionService.createSession({
+      userId: fullUser.id,
+      authMethod: 'PASSWORD',
+      userAgent:
+        typeof req.headers['user-agent'] === 'string'
+          ? req.headers['user-agent']
+          : null,
+      ipAddress: getClientIp(req),
+    });
+
+    setSessionCookieOnResponse(res, req, cookieToken, {
+      isProduction: isProductionRuntime(),
     });
 
     res.json({
-      token,
       user: toAuthUser(fullUser),
     });
   } catch (err: unknown) {
@@ -530,8 +529,17 @@ app.post('/api/auth/login', async (req, res) => {
 
 app.post('/api/auth/firebase-sync', requireAuth, async (req: AuthRequest, res) => {
   try {
+    const clientIp = getClientIp(req);
+    await firebaseSyncRateLimiter.checkAndRecord({
+      key: `firebase-sync:ip:${clientIp}:user:${req.authUser!.id}`,
+      windowMs: 15 * 60 * 1000,
+      maxHits: 20,
+      message: 'Too many attempts. Please try again later.',
+    });
+
     const requestedRole = req.body?.role;
     const authUser = req.authUser!;
+    const initialRole = authUser.role;
 
     if (typeof requestedRole === 'string' && requestedRole.trim().toUpperCase() === 'ADMIN') {
       return sendAuthError(res, {
@@ -599,8 +607,48 @@ app.post('/api/auth/firebase-sync', requireAuth, async (req: AuthRequest, res) =
       }
     }
 
+    const roleChanged = initialRole !== authUser.role;
+    const userAgent =
+      typeof req.headers['user-agent'] === 'string'
+        ? req.headers['user-agent']
+        : null;
+    const clientIpAddress = getClientIp(req);
+
+    if (req.authSession && roleChanged) {
+      const rotated = await sessionService.rotateSession(req.authSession, {
+        authMethod: 'GOOGLE',
+        userAgent,
+        ipAddress: clientIpAddress,
+        reason: 'ROLE_UPDATED',
+        allowGraceWindow: false,
+      });
+      if (rotated.rotated && rotated.cookieToken) {
+        setSessionCookieOnResponse(res, req, rotated.cookieToken, {
+          isProduction: isProductionRuntime(),
+        });
+      }
+    } else if (!req.authSession) {
+      const { cookieToken } = await sessionService.createSession({
+        userId: authUser.id,
+        authMethod: 'GOOGLE',
+        userAgent,
+        ipAddress: clientIpAddress,
+      });
+      setSessionCookieOnResponse(res, req, cookieToken, {
+        isProduction: isProductionRuntime(),
+      });
+    }
+
     res.json({ user: authUser });
   } catch (err) {
+    if (err instanceof RateLimitError) {
+      return sendAuthError(res, {
+        code: err.code,
+        message: err.message,
+        statusCode: err.statusCode,
+        retryAfterSeconds: err.retryAfterSeconds,
+      });
+    }
     console.error('Firebase sync error:', err);
     return sendAuthError(res, {
       code: AUTH_ERROR_CODES.SERVER_ERROR,
@@ -611,69 +659,86 @@ app.post('/api/auth/firebase-sync', requireAuth, async (req: AuthRequest, res) =
 });
 
 app.post('/api/auth/admin-bootstrap', requireAuth, async (req: AuthRequest, res) => {
+  const clientIp = getClientIp(req);
+  const userAgent =
+    typeof req.headers['user-agent'] === 'string'
+      ? req.headers['user-agent']
+      : null;
+  const providedToken =
+    req.body?.bootstrapToken ?? req.headers['x-admin-bootstrap-token'];
+
   try {
-    const clientIp = getClientIp(req);
-    adminBootstrapRateLimiter.checkAndRecord({
+    await adminBootstrapRateLimiter.checkAndRecord({
+      key: `admin-bootstrap:ip:${clientIp}`,
+      windowMs: 15 * 60 * 1000,
+      maxHits: 10,
+      message: 'Too many attempts. Please try again later.',
+    });
+    await adminBootstrapRateLimiter.checkAndRecord({
       key: `admin-bootstrap:ip:${clientIp}:user:${req.authUser!.id}`,
       windowMs: 15 * 60 * 1000,
       maxHits: 5,
       message: 'Too many attempts. Please try again later.',
     });
 
-    const [targetUser] = await db
-      .select({
-        id: users.id,
-        email: users.email,
-        isDemo: users.isDemo,
-        isActive: users.isActive,
-      })
-      .from(users)
-      .where(eq(users.id, req.authUser!.id))
-      .limit(1);
-
-    if (
-      !targetUser ||
-      !targetUser.isActive ||
-      targetUser.isDemo ||
-      isDemoEmailAddress(targetUser.email)
-    ) {
-      return sendAuthError(res, {
-        code: AUTH_ERROR_CODES.FORBIDDEN,
-        message: 'This account is not eligible for administrator provisioning.',
-        statusCode: 403,
-      });
-    }
-
-    const providedToken = req.body?.bootstrapToken ?? req.headers['x-admin-bootstrap-token'];
-    if (!verifyAdminBootstrapToken(providedToken)) {
-      return sendAuthError(res, {
-        code: AUTH_ERROR_CODES.FORBIDDEN,
-        message: 'Valid administrator bootstrap token is required.',
-        statusCode: 403,
-      });
-    }
-
-    const [updated] = await db
-      .update(users)
-      .set({ role: 'ADMIN' })
-      .where(eq(users.id, req.authUser!.id))
-      .returning();
-
-    const authUser = toAuthUser(updated);
-    const token = signSessionToken({
-      id: authUser.id,
-      uid: authUser.uid,
-      email: authUser.email,
-      role: authUser.role,
+    const { user: updated } = await adminBootstrapService.provisionAdmin({
+      userId: req.authUser!.id,
+      providedToken,
+      ipAddress: clientIp,
+      userAgent,
     });
 
-    res.json({ token, user: authUser });
+    const authUser = toAuthUser(updated);
+
+    if (req.authSession) {
+      const rotated = await sessionService.rotateSession(req.authSession, {
+        authMethod: 'BOOTSTRAP',
+        userAgent,
+        ipAddress: clientIp,
+        reason: 'PRIVILEGE_ESCALATION',
+        allowGraceWindow: false,
+      });
+      if (rotated.rotated && rotated.cookieToken) {
+        setSessionCookieOnResponse(res, req, rotated.cookieToken, {
+          isProduction: isProductionRuntime(),
+        });
+      }
+    } else {
+      const { cookieToken } = await sessionService.createSession({
+        userId: authUser.id,
+        authMethod: 'BOOTSTRAP',
+        userAgent,
+        ipAddress: clientIp,
+      });
+      setSessionCookieOnResponse(res, req, cookieToken, {
+        isProduction: isProductionRuntime(),
+      });
+    }
+
+    res.json({ user: authUser, bootstrapDeactivated: true });
   } catch (err) {
     if (err instanceof RateLimitError) {
+      await adminBootstrapService.recordRejectedAttempt({
+        actorUserId: req.authUser?.id ?? null,
+        actorEmail: req.authUser?.email ?? null,
+        providedToken,
+        reason: 'RATE_LIMITED',
+        ipAddress: clientIp,
+        userAgent,
+      });
       return sendAuthError(res, {
         code: err.code,
         message: err.message,
         statusCode: err.statusCode,
+        retryAfterSeconds: err.retryAfterSeconds,
+      });
+    }
+    if (err instanceof AuthAppError) {
+      return sendAuthError(res, {
+        code: err.code,
+        message: err.message,
+        statusCode: err.statusCode,
+        fieldErrors: err.fieldErrors,
         retryAfterSeconds: err.retryAfterSeconds,
       });
     }
@@ -794,12 +859,150 @@ app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
       vehicleOwner: owner || null,
       driverDocsCount,
       ownerVehiclesCount,
+      session: req.authSession
+        ? {
+            expiresAt: req.authSession.expiresAt.toISOString(),
+            idleExpiresAt: req.authSession.idleExpiresAt.toISOString(),
+            authMethod: req.authSession.authMethod,
+          }
+        : null,
     });
   } catch (err) {
     console.error('Get me error:', err);
     return sendAuthError(res, {
       code: AUTH_ERROR_CODES.SERVER_ERROR,
       message: 'Unable to load your profile right now.',
+      statusCode: 500,
+    });
+  }
+});
+
+app.post('/api/auth/logout', async (req, res) => {
+  try {
+    const rawCookie = getSessionCookieFromRequest(req);
+    const hasBearer = Boolean(req.headers.authorization?.startsWith('Bearer '));
+    if (rawCookie && !hasBearer && !verifyCookieCsrfProtection(req)) {
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.FORBIDDEN,
+        message: 'Cross-site request rejected. Refresh the page and try again.',
+        statusCode: 403,
+      });
+    }
+
+    if (rawCookie) {
+      await sessionService.revokeSessionByCookie(rawCookie, 'USER_LOGOUT');
+    }
+
+    clearSessionCookieOnResponse(res, req, {
+      isProduction: isProductionRuntime(),
+    });
+    res.json({ success: true, message: 'Signed out successfully.' });
+  } catch (err) {
+    console.error('Logout error:', err);
+    clearSessionCookieOnResponse(res, req, {
+      isProduction: isProductionRuntime(),
+    });
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.SERVER_ERROR,
+      message: 'Unable to complete sign out right now.',
+      statusCode: 500,
+    });
+  }
+});
+
+app.post('/api/auth/logout-all', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const revokedCount = await sessionService.revokeAllUserSessions(
+      req.authUser!.id,
+      'USER_LOGOUT_ALL'
+    );
+    clearSessionCookieOnResponse(res, req, {
+      isProduction: isProductionRuntime(),
+    });
+    res.json({
+      success: true,
+      revokedCount,
+      message: 'Signed out from all active sessions.',
+    });
+  } catch (err) {
+    console.error('Logout all sessions error:', err);
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.SERVER_ERROR,
+      message: 'Unable to revoke sessions right now.',
+      statusCode: 500,
+    });
+  }
+});
+
+app.post('/api/auth/session/rotate', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const clientIp = getClientIp(req);
+    await accountActionRateLimiter.checkAndRecord({
+      key: `session-rotate:user:${req.authUser!.id}:ip:${clientIp}`,
+      windowMs: 15 * 60 * 1000,
+      maxHits: 30,
+      message: 'Too many attempts. Please try again later.',
+    });
+
+    const userAgent =
+      typeof req.headers['user-agent'] === 'string'
+        ? req.headers['user-agent']
+        : null;
+
+    let activeSession = req.authSession;
+    if (req.authSession) {
+      const rotated = await sessionService.rotateSession(req.authSession, {
+        userAgent,
+        ipAddress: clientIp,
+        reason: 'EXPLICIT_ROTATE',
+        allowGraceWindow: false,
+        preserveAbsoluteExpiry: true,
+      });
+      if (!rotated.rotated) {
+        return sendAuthError(res, {
+          code: AUTH_ERROR_CODES.UNAUTHORIZED,
+          message: 'Your session is no longer valid. Please sign in again.',
+          statusCode: 401,
+        });
+      }
+      activeSession = rotated.session;
+      setSessionCookieOnResponse(res, req, rotated.cookieToken, {
+        isProduction: isProductionRuntime(),
+      });
+    } else {
+      const created = await sessionService.createSession({
+        userId: req.authUser!.id,
+        authMethod: 'GOOGLE',
+        userAgent,
+        ipAddress: clientIp,
+      });
+      activeSession = created.session;
+      setSessionCookieOnResponse(res, req, created.cookieToken, {
+        isProduction: isProductionRuntime(),
+      });
+    }
+
+    res.json({
+      user: req.authUser,
+      session: {
+        expiresAt: activeSession.expiresAt.toISOString(),
+        idleExpiresAt: activeSession.idleExpiresAt.toISOString(),
+        authMethod: activeSession.authMethod,
+      },
+    });
+  } catch (err) {
+    if (err instanceof RateLimitError) {
+      return sendAuthError(res, {
+        code: err.code,
+        message: err.message,
+        statusCode: err.statusCode,
+        retryAfterSeconds: err.retryAfterSeconds,
+      });
+    }
+    console.error('Session rotate error:', err);
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.SERVER_ERROR,
+      message: 'Unable to refresh session right now.',
       statusCode: 500,
     });
   }
@@ -939,6 +1142,14 @@ app.patch('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
 
 app.post('/api/auth/me/password', requireAuth, async (req: AuthRequest, res) => {
   try {
+    const clientIp = getClientIp(req);
+    await accountActionRateLimiter.checkAndRecord({
+      key: `password-change:user:${req.authUser!.id}:ip:${clientIp}`,
+      windowMs: 15 * 60 * 1000,
+      maxHits: 10,
+      message: 'Too many attempts. Please try again later.',
+    });
+
     const { currentPassword, newPassword, confirmPassword } = req.body ?? {};
     const pwStrength = validatePasswordStrength(newPassword);
     if (!pwStrength.valid) {
@@ -993,8 +1204,39 @@ app.post('/api/auth/me/password', requireAuth, async (req: AuthRequest, res) => 
       .set({ passwordHash: hashPassword(newPassword) })
       .where(eq(users.id, userRow.id));
 
+    await sessionService.revokeAllUserSessions(
+      userRow.id,
+      'PASSWORD_CHANGE',
+      req.authSession?.sessionId
+    );
+
+    if (req.authSession) {
+      const rotated = await sessionService.rotateSession(req.authSession, {
+        userAgent:
+          typeof req.headers['user-agent'] === 'string'
+            ? req.headers['user-agent']
+            : null,
+        ipAddress: clientIp,
+        reason: 'PASSWORD_CHANGE',
+        allowGraceWindow: false,
+      });
+      if (rotated.rotated && rotated.cookieToken) {
+        setSessionCookieOnResponse(res, req, rotated.cookieToken, {
+          isProduction: isProductionRuntime(),
+        });
+      }
+    }
+
     res.json({ message: 'Password updated successfully.' });
   } catch (err) {
+    if (err instanceof RateLimitError) {
+      return sendAuthError(res, {
+        code: err.code,
+        message: err.message,
+        statusCode: err.statusCode,
+        retryAfterSeconds: err.retryAfterSeconds,
+      });
+    }
     console.error('Change password error:', err);
     return sendAuthError(res, {
       code: AUTH_ERROR_CODES.SERVER_ERROR,
@@ -1006,6 +1248,14 @@ app.post('/api/auth/me/password', requireAuth, async (req: AuthRequest, res) => 
 
 app.post('/api/auth/me/deactivate', requireAuth, async (req: AuthRequest, res) => {
   try {
+    const clientIp = getClientIp(req);
+    await accountActionRateLimiter.checkAndRecord({
+      key: `deactivate:user:${req.authUser!.id}:ip:${clientIp}`,
+      windowMs: 15 * 60 * 1000,
+      maxHits: 5,
+      message: 'Too many attempts. Please try again later.',
+    });
+
     if (req.authUser!.role === 'ADMIN') {
       return sendAuthError(res, {
         code: AUTH_ERROR_CODES.FORBIDDEN,
@@ -1045,8 +1295,21 @@ app.post('/api/auth/me/deactivate', requireAuth, async (req: AuthRequest, res) =
       .set({ isActive: false })
       .where(eq(users.id, userRow.id));
 
+    await sessionService.revokeAllUserSessions(userRow.id, 'ACCOUNT_DEACTIVATED');
+    clearSessionCookieOnResponse(res, req, {
+      isProduction: isProductionRuntime(),
+    });
+
     res.json({ message: 'Account deactivated.' });
   } catch (err) {
+    if (err instanceof RateLimitError) {
+      return sendAuthError(res, {
+        code: err.code,
+        message: err.message,
+        statusCode: err.statusCode,
+        retryAfterSeconds: err.retryAfterSeconds,
+      });
+    }
     console.error('Deactivate account error:', err);
     return sendAuthError(res, {
       code: AUTH_ERROR_CODES.SERVER_ERROR,
@@ -1473,7 +1736,10 @@ app.post('/api/pricing/quote', async (req, res) => {
       serviceType: serviceType as ServiceType,
       rentalOption: rentalOption as RentalOption,
       durationUnit: durationUnit as DurationUnit,
-      durationCount: Number(durationCount) || 1,
+      durationCount:
+        durationCount === undefined || durationCount === null || durationCount === ''
+          ? 1
+          : Number(durationCount),
     });
 
     res.json({ quote });
@@ -1506,17 +1772,31 @@ app.post('/api/bookings', requireAuth, async (req: AuthRequest, res) => {
     if (!startDateIso || !pickupLocation || !customerName || !customerPhone || !customerEmail) {
       return res.status(400).json({
         error: 'Pickup date, pickup location, and customer contact details are required.',
+        code: 'MISSING_REQUIRED_FIELDS',
       });
     }
 
+    const parsedDriverId =
+      driverId === undefined || driverId === null || driverId === ''
+        ? null
+        : Number(driverId);
+    const parsedVehicleId =
+      vehicleId === undefined || vehicleId === null || vehicleId === ''
+        ? null
+        : Number(vehicleId);
+    const parsedDurationCount =
+      durationCount === undefined || durationCount === null || durationCount === ''
+        ? 1
+        : Number(durationCount);
+
     const result = await createTransactionalBooking({
       customerId: req.authUser!.id,
-      driverId: driverId ? Number(driverId) : null,
-      vehicleId: vehicleId ? Number(vehicleId) : null,
+      driverId: parsedDriverId,
+      vehicleId: parsedVehicleId,
       serviceType: serviceType as ServiceType,
       rentalOption: rentalOption as RentalOption,
       durationUnit: durationUnit as DurationUnit,
-      durationCount: Math.max(1, Number(durationCount) || 1),
+      durationCount: parsedDurationCount,
       startDateIso: String(startDateIso),
       pickupLocation: String(pickupLocation),
       destination: destination ? String(destination) : undefined,
@@ -1528,6 +1808,14 @@ app.post('/api/bookings', requireAuth, async (req: AuthRequest, res) => {
 
     res.status(201).json(result);
   } catch (err: unknown) {
+    const bookingErr =
+      err instanceof BookingServiceError ? err : mapPostgresBookingError(err);
+    if (bookingErr) {
+      return res.status(bookingErr.statusCode).json({
+        error: bookingErr.message,
+        code: bookingErr.code,
+      });
+    }
     const message = err instanceof Error ? err.message : 'Failed to create booking.';
     const status = message.includes('already') || message.includes('unavailable') ? 409 : 400;
     res.status(status).json({ error: message });
@@ -1757,15 +2045,55 @@ app.post('/api/bookings/:id/cancel', requireAuth, async (req: AuthRequest, res) 
     }
 
     const updated = await db.transaction(async (tx) => {
+      const [lockedBooking] = await tx
+        .select()
+        .from(bookings)
+        .where(eq(bookings.id, id))
+        .for('update')
+        .limit(1);
+
+      if (!lockedBooking || lockedBooking.customerId !== req.authUser!.id) {
+        throw new BookingServiceError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
+      }
+
+      if (!['PENDING', 'AWAITING_PAYMENT', 'CONFIRMED'].includes(lockedBooking.status)) {
+        throw new BookingServiceError(
+          409,
+          'INVALID_STATUS_TRANSITION',
+          `Bookings in ${lockedBooking.status} status cannot be cancelled.`
+        );
+      }
+
+      assertValidBookingTransition(lockedBooking.status, 'CANCELLED');
+
+      const [paidCheck] = await tx
+        .select({ id: payments.id })
+        .from(payments)
+        .where(
+          and(
+            eq(payments.bookingId, lockedBooking.id),
+            inArray(payments.status, ['PAID', 'REFUND_PENDING'])
+          )
+        )
+        .for('update')
+        .limit(1);
+
+      if (paidCheck) {
+        throw new BookingConflictError(
+          'Payment was finalized concurrently. Please retry cancellation to initiate refund.',
+          'PAYMENT_CONCURRENCY_CONFLICT'
+        );
+      }
+
       const [row] = await tx
         .update(bookings)
         .set({ status: 'CANCELLED', updatedAt: new Date() })
-        .where(eq(bookings.id, booking.id))
+        .where(eq(bookings.id, lockedBooking.id))
         .returning();
 
       await tx.insert(bookingStatusLogs).values({
-        bookingId: booking.id,
-        fromStatus: booking.status,
+        bookingId: lockedBooking.id,
+        fromStatus: lockedBooking.status,
         toStatus: 'CANCELLED',
         changedByUserId: req.authUser!.id,
         note: 'Cancelled by customer prior to payment.',
@@ -1773,50 +2101,50 @@ app.post('/api/bookings/:id/cancel', requireAuth, async (req: AuthRequest, res) 
 
       await createNotification(
         {
-          userId: booking.customerId,
+          userId: lockedBooking.customerId,
           type: 'BOOKING',
-          title: `Booking Cancelled (${booking.bookingCode})`,
-          message: `Booking ${booking.bookingCode} was cancelled prior to payment.`,
-          linkUrl: `/dashboard/bookings/${booking.id}`,
+          title: `Booking Cancelled (${lockedBooking.bookingCode})`,
+          message: `Booking ${lockedBooking.bookingCode} was cancelled prior to payment.`,
+          linkUrl: `/dashboard/bookings/${lockedBooking.id}`,
         },
         tx as unknown as typeof db
       );
 
-      if (booking.driverId) {
+      if (lockedBooking.driverId) {
         const [drv] = await tx
           .select({ userId: driverProfiles.userId })
           .from(driverProfiles)
-          .where(eq(driverProfiles.id, booking.driverId))
+          .where(eq(driverProfiles.id, lockedBooking.driverId))
           .limit(1);
         if (drv) {
           await createNotification(
             {
               userId: drv.userId,
               type: 'BOOKING',
-              title: `Trip Cancelled (${booking.bookingCode})`,
-              message: `Customer cancelled booking ${booking.bookingCode}. Your calendar slot is now open.`,
-              linkUrl: `/dashboard/bookings/${booking.id}`,
+              title: `Trip Cancelled (${lockedBooking.bookingCode})`,
+              message: `Customer cancelled booking ${lockedBooking.bookingCode}. Your calendar slot is now open.`,
+              linkUrl: `/dashboard/bookings/${lockedBooking.id}`,
             },
             tx as unknown as typeof db
           );
         }
       }
 
-      if (booking.vehicleId) {
+      if (lockedBooking.vehicleId) {
         const [veh] = await tx
           .select({ ownerUserId: vehicleOwners.userId })
           .from(vehicles)
           .innerJoin(vehicleOwners, eq(vehicles.ownerId, vehicleOwners.id))
-          .where(eq(vehicles.id, booking.vehicleId))
+          .where(eq(vehicles.id, lockedBooking.vehicleId))
           .limit(1);
         if (veh) {
           await createNotification(
             {
               userId: veh.ownerUserId,
               type: 'BOOKING',
-              title: `Rental Cancelled (${booking.bookingCode})`,
-              message: `Customer cancelled rental ${booking.bookingCode}. Vehicle slot has been released.`,
-              linkUrl: `/dashboard/bookings/${booking.id}`,
+              title: `Rental Cancelled (${lockedBooking.bookingCode})`,
+              message: `Customer cancelled rental ${lockedBooking.bookingCode}. Vehicle slot has been released.`,
+              linkUrl: `/dashboard/bookings/${lockedBooking.id}`,
             },
             tx as unknown as typeof db
           );
@@ -1828,7 +2156,7 @@ app.post('/api/bookings/:id/cancel', requireAuth, async (req: AuthRequest, res) 
 
     res.json({ booking: updated });
   } catch (err) {
-    if (err instanceof PaymentServiceError) {
+    if (err instanceof PaymentServiceError || err instanceof BookingServiceError) {
       return res.status(err.statusCode).json({ error: err.message, code: err.code });
     }
     console.error('Cancel booking error:', err);
@@ -2437,36 +2765,72 @@ app.post(
   requireRole('DRIVER', 'ADMIN'),
   async (req: AuthRequest, res) => {
     try {
-      const [profile] = await db
-        .select()
-        .from(driverProfiles)
-        .where(eq(driverProfiles.userId, req.authUser!.id))
-        .limit(1);
-
-      if (!profile) {
-        return res.status(404).json({ error: 'Driver profile not found.' });
-      }
-
       const { startDate, endDate, reason = 'Personal Unavailable' } = req.body ?? {};
-      const start = new Date(startDate);
-      const end = new Date(endDate);
-      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
-        return res.status(400).json({ error: 'Valid start and end dates required.' });
-      }
+      const { startDate: start, endDate: end } = validateAvailabilityBlockDates(
+        startDate,
+        endDate
+      );
 
-      const [block] = await db
-        .insert(availabilityBlocks)
-        .values({
-          targetType: 'DRIVER',
-          targetId: profile.id,
-          startDate: start,
-          endDate: end,
-          reason: String(reason),
-        })
-        .returning();
+      const block = await db.transaction(async (tx) => {
+        const [profile] = await tx
+          .select()
+          .from(driverProfiles)
+          .where(eq(driverProfiles.userId, req.authUser!.id))
+          .for('update')
+          .limit(1);
+
+        if (!profile) {
+          throw new BookingServiceError(
+            404,
+            'DRIVER_NOT_FOUND',
+            'Driver profile not found.'
+          );
+        }
+
+        const conflictingBookings = await tx
+          .select({ id: bookings.id })
+          .from(bookings)
+          .where(
+            and(
+              eq(bookings.driverId, profile.id),
+              inArray(bookings.status, [...ACTIVE_BOOKING_STATUSES]),
+              lt(bookings.startDate, end),
+              gt(bookings.endDate, start)
+            )
+          )
+          .for('update')
+          .limit(1);
+
+        if (conflictingBookings.length > 0) {
+          throw new BookingConflictError(
+            'Cannot block dates that overlap an existing active booking.',
+            'BOOKING_CONFLICT'
+          );
+        }
+
+        const [created] = await tx
+          .insert(availabilityBlocks)
+          .values({
+            targetType: 'DRIVER',
+            targetId: profile.id,
+            startDate: start,
+            endDate: end,
+            reason: String(reason || 'Personal Unavailable').trim() || 'Personal Unavailable',
+          })
+          .returning();
+
+        return created;
+      });
 
       res.status(201).json({ block });
     } catch (err) {
+      const bookingErr =
+        err instanceof BookingServiceError ? err : mapPostgresBookingError(err);
+      if (bookingErr) {
+        return res
+          .status(bookingErr.statusCode)
+          .json({ error: bookingErr.message, code: bookingErr.code });
+      }
       console.error('Driver availability block error:', err);
       res.status(500).json({ error: 'Unable to save availability block.' });
     }
@@ -2520,6 +2884,9 @@ app.post(
   async (req: AuthRequest, res) => {
     try {
       const bookingId = Number(req.params.id);
+      if (!Number.isInteger(bookingId) || bookingId <= 0) {
+        return res.status(400).json({ error: 'Invalid booking ID.' });
+      }
       const decision = String(req.body?.decision || '').toUpperCase();
       if (!['ACCEPTED', 'REJECTED'].includes(decision)) {
         return res.status(400).json({ error: 'Decision must be ACCEPTED or REJECTED.' });
@@ -2541,43 +2908,31 @@ app.post(
         });
       }
 
-      const [booking] = await db
+      const [initialBooking] = await db
         .select()
         .from(bookings)
         .where(eq(bookings.id, bookingId))
         .limit(1);
 
-      if (!booking || booking.driverId !== profile.id) {
+      if (!initialBooking || initialBooking.driverId !== profile.id) {
         return res.status(404).json({ error: 'Booking not found.' });
       }
 
-      if (['CANCELLED', 'COMPLETED', 'REFUNDED'].includes(booking.status)) {
+      if (!['PENDING', 'AWAITING_PAYMENT', 'CONFIRMED'].includes(initialBooking.status)) {
         return res.status(400).json({
-          error: `Cannot update assignment for a ${booking.status.toLowerCase()} booking.`,
+          error: `Cannot update assignment for a ${initialBooking.status.toLowerCase()} booking.`,
         });
       }
 
-      if (booking.driverDecision !== 'PENDING') {
+      if (initialBooking.driverDecision !== 'PENDING') {
         return res.status(409).json({
-          error: `Assignment has already been ${booking.driverDecision?.toLowerCase()}.`,
+          error: `Assignment has already been ${initialBooking.driverDecision?.toLowerCase()}.`,
         });
-      }
-
-      if (decision === 'ACCEPTED') {
-        const conflict = await checkAvailabilityConflicts({
-          driverId: profile.id,
-          startDate: booking.startDate,
-          endDate: booking.endDate,
-          excludeBookingId: booking.id,
-        });
-        if (conflict) {
-          return res.status(409).json({ error: conflict });
-        }
       }
 
       if (decision === 'REJECTED') {
         const refundResult = await paymentLifecycle.refundPaidBooking({
-          bookingId: booking.id,
+          bookingId: initialBooking.id,
           actorUserId: req.authUser!.id,
           reason: `Driver ${profile.fullName} rejected booking assignment`,
           overrides: { driverDecision: 'REJECTED' },
@@ -2587,10 +2942,88 @@ app.post(
         }
       }
 
-      const nextStatus =
-        decision === 'REJECTED' ? 'CANCELLED' : booking.status;
-
       const updated = await db.transaction(async (tx) => {
+        const [lockedProfile] = await tx
+          .select()
+          .from(driverProfiles)
+          .where(eq(driverProfiles.id, profile.id))
+          .for('update')
+          .limit(1);
+
+        if (!lockedProfile) {
+          throw new BookingServiceError(404, 'DRIVER_NOT_FOUND', 'Driver profile not found.');
+        }
+
+        if (decision === 'ACCEPTED' && lockedProfile.verificationStatus !== 'VERIFIED') {
+          throw new BookingServiceError(
+            403,
+            'DRIVER_NOT_VERIFIED',
+            'Only verified drivers can accept confirmed bookings.'
+          );
+        }
+
+        const [booking] = await tx
+          .select()
+          .from(bookings)
+          .where(eq(bookings.id, bookingId))
+          .for('update')
+          .limit(1);
+
+        if (!booking || booking.driverId !== lockedProfile.id) {
+          throw new BookingServiceError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
+        }
+
+        if (!['PENDING', 'AWAITING_PAYMENT', 'CONFIRMED'].includes(booking.status)) {
+          throw new BookingValidationError(
+            `Cannot update assignment for a ${booking.status.toLowerCase()} booking.`,
+            'INVALID_STATUS_TRANSITION'
+          );
+        }
+
+        if (booking.driverDecision !== 'PENDING') {
+          throw new BookingConflictError(
+            `Assignment has already been ${booking.driverDecision?.toLowerCase()}.`,
+            'DECISION_ALREADY_RECORDED'
+          );
+        }
+
+        if (decision === 'ACCEPTED') {
+          const conflict = await checkAvailabilityConflicts(
+            {
+              driverId: lockedProfile.id,
+              startDate: booking.startDate,
+              endDate: booking.endDate,
+              excludeBookingId: booking.id,
+              lockRows: true,
+            },
+            tx as unknown as typeof db
+          );
+          if (conflict) {
+            throw new BookingConflictError(conflict, 'DRIVER_UNAVAILABLE');
+          }
+        } else {
+          const [paidCheck] = await tx
+            .select({ id: payments.id })
+            .from(payments)
+            .where(
+              and(
+                eq(payments.bookingId, booking.id),
+                inArray(payments.status, ['PAID', 'REFUND_PENDING'])
+              )
+            )
+            .for('update')
+            .limit(1);
+          if (paidCheck) {
+            throw new BookingConflictError(
+              'Payment was finalized concurrently. Please retry declining so the customer refund can be processed.',
+              'PAYMENT_CONCURRENCY_CONFLICT'
+            );
+          }
+          assertValidBookingTransition(booking.status, 'CANCELLED');
+        }
+
+        const nextStatus = decision === 'REJECTED' ? 'CANCELLED' : booking.status;
+
         const [row] = await tx
           .update(bookings)
           .set({
@@ -2619,8 +3052,8 @@ app.post(
                 : `Driver Declined (${booking.bookingCode})`,
             message:
               decision === 'ACCEPTED'
-                ? `${profile.fullName} accepted your assignment for ${booking.bookingCode}.`
-                : `${profile.fullName} declined assignment ${booking.bookingCode}. Booking has been cancelled.`,
+                ? `${lockedProfile.fullName} accepted your assignment for ${booking.bookingCode}.`
+                : `${lockedProfile.fullName} declined assignment ${booking.bookingCode}. Booking has been cancelled.`,
             linkUrl: `/dashboard/bookings/${booking.id}`,
           },
           tx as unknown as typeof db
@@ -2633,6 +3066,13 @@ app.post(
     } catch (err) {
       if (err instanceof PaymentServiceError) {
         return res.status(err.statusCode).json({ error: err.message, code: err.code });
+      }
+      const bookingErr =
+        err instanceof BookingServiceError ? err : mapPostgresBookingError(err);
+      if (bookingErr) {
+        return res
+          .status(bookingErr.statusCode)
+          .json({ error: bookingErr.message, code: bookingErr.code });
       }
       console.error('Driver decision error:', err);
       res.status(500).json({ error: 'Unable to update booking decision.' });
@@ -2647,6 +3087,9 @@ app.post(
   async (req: AuthRequest, res) => {
     try {
       const bookingId = Number(req.params.id);
+      if (!Number.isInteger(bookingId) || bookingId <= 0) {
+        return res.status(400).json({ error: 'Invalid booking ID.' });
+      }
       const nextStatus = String(req.body?.status || '').toUpperCase();
       if (!['IN_PROGRESS', 'COMPLETED'].includes(nextStatus)) {
         return res
@@ -2654,42 +3097,52 @@ app.post(
           .json({ error: 'Driver can transition trips to IN_PROGRESS or COMPLETED.' });
       }
 
-      const [profile] = await db
-        .select()
-        .from(driverProfiles)
-        .where(eq(driverProfiles.userId, req.authUser!.id))
-        .limit(1);
-
-      if (!profile) {
-        return res.status(404).json({ error: 'Driver profile not found.' });
-      }
-
-      const [booking] = await db
-        .select()
-        .from(bookings)
-        .where(eq(bookings.id, bookingId))
-        .limit(1);
-
-      if (!booking || booking.driverId !== profile.id) {
-        return res.status(404).json({ error: 'Booking not found.' });
-      }
-
-      if (
-        nextStatus === 'IN_PROGRESS' &&
-        (booking.status !== 'CONFIRMED' || booking.driverDecision !== 'ACCEPTED')
-      ) {
-        return res.status(400).json({
-          error: 'Only confirmed bookings that you have accepted can be started.',
-        });
-      }
-
-      if (nextStatus === 'COMPLETED' && booking.status !== 'IN_PROGRESS') {
-        return res.status(400).json({
-          error: 'Only trips currently in progress can be marked completed.',
-        });
-      }
-
       const [updated] = await db.transaction(async (tx) => {
+        const [profile] = await tx
+          .select()
+          .from(driverProfiles)
+          .where(eq(driverProfiles.userId, req.authUser!.id))
+          .for('update')
+          .limit(1);
+
+        if (!profile) {
+          throw new BookingServiceError(
+            404,
+            'DRIVER_NOT_FOUND',
+            'Driver profile not found.'
+          );
+        }
+
+        const [booking] = await tx
+          .select()
+          .from(bookings)
+          .where(eq(bookings.id, bookingId))
+          .for('update')
+          .limit(1);
+
+        if (!booking || booking.driverId !== profile.id) {
+          throw new BookingServiceError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
+        }
+
+        if (
+          nextStatus === 'IN_PROGRESS' &&
+          (booking.status !== 'CONFIRMED' || booking.driverDecision !== 'ACCEPTED')
+        ) {
+          throw new BookingValidationError(
+            'Only confirmed bookings that you have accepted can be started.',
+            'INVALID_STATUS_TRANSITION'
+          );
+        }
+
+        if (nextStatus === 'COMPLETED' && booking.status !== 'IN_PROGRESS') {
+          throw new BookingValidationError(
+            'Only trips currently in progress can be marked completed.',
+            'INVALID_STATUS_TRANSITION'
+          );
+        }
+
+        assertValidBookingTransition(booking.status, nextStatus);
+
         const rows = await tx
           .update(bookings)
           .set({ status: nextStatus, updatedAt: new Date() })
@@ -2707,7 +3160,7 @@ app.post(
         if (nextStatus === 'COMPLETED') {
           await tx
             .update(driverProfiles)
-            .set({ totalTrips: profile.totalTrips + 1 })
+            .set({ totalTrips: sql`${driverProfiles.totalTrips} + 1` })
             .where(eq(driverProfiles.id, profile.id));
         }
 
@@ -2733,6 +3186,13 @@ app.post(
 
       res.json({ booking: updated });
     } catch (err) {
+      const bookingErr =
+        err instanceof BookingServiceError ? err : mapPostgresBookingError(err);
+      if (bookingErr) {
+        return res
+          .status(bookingErr.statusCode)
+          .json({ error: bookingErr.message, code: bookingErr.code });
+      }
       console.error('Driver trip status error:', err);
       res.status(500).json({ error: 'Unable to update trip status.' });
     }
@@ -3360,41 +3820,78 @@ app.post(
     try {
       const { vehicleId, startDate, endDate, reason = 'Scheduled Maintenance' } =
         req.body ?? {};
-      const [owner] = await db
-        .select()
-        .from(vehicleOwners)
-        .where(eq(vehicleOwners.userId, req.authUser!.id))
-        .limit(1);
-
-      const [vehicle] = await db
-        .select()
-        .from(vehicles)
-        .where(eq(vehicles.id, Number(vehicleId)))
-        .limit(1);
-
-      if (!vehicle || !owner || vehicle.ownerId !== owner.id) {
-        return res.status(404).json({ error: 'Vehicle not found.' });
+      const parsedVehicleId = Number(vehicleId);
+      if (!Number.isInteger(parsedVehicleId) || parsedVehicleId <= 0) {
+        return res.status(400).json({ error: 'Valid vehicle ID is required.' });
       }
 
-      const start = new Date(startDate);
-      const end = new Date(endDate);
-      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
-        return res.status(400).json({ error: 'Valid start and end dates required.' });
-      }
+      const { startDate: start, endDate: end } = validateAvailabilityBlockDates(
+        startDate,
+        endDate
+      );
 
-      const [block] = await db
-        .insert(availabilityBlocks)
-        .values({
-          targetType: 'VEHICLE',
-          targetId: vehicle.id,
-          startDate: start,
-          endDate: end,
-          reason: String(reason),
-        })
-        .returning();
+      const block = await db.transaction(async (tx) => {
+        const [owner] = await tx
+          .select()
+          .from(vehicleOwners)
+          .where(eq(vehicleOwners.userId, req.authUser!.id))
+          .limit(1);
+
+        const [vehicle] = await tx
+          .select()
+          .from(vehicles)
+          .where(eq(vehicles.id, parsedVehicleId))
+          .for('update')
+          .limit(1);
+
+        if (!vehicle || !owner || vehicle.ownerId !== owner.id) {
+          throw new BookingServiceError(404, 'VEHICLE_NOT_FOUND', 'Vehicle not found.');
+        }
+
+        const conflictingBookings = await tx
+          .select({ id: bookings.id })
+          .from(bookings)
+          .where(
+            and(
+              eq(bookings.vehicleId, vehicle.id),
+              inArray(bookings.status, [...ACTIVE_BOOKING_STATUSES]),
+              lt(bookings.startDate, end),
+              gt(bookings.endDate, start)
+            )
+          )
+          .for('update')
+          .limit(1);
+
+        if (conflictingBookings.length > 0) {
+          throw new BookingConflictError(
+            'Cannot block vehicle dates that overlap an existing active booking.',
+            'BOOKING_CONFLICT'
+          );
+        }
+
+        const [created] = await tx
+          .insert(availabilityBlocks)
+          .values({
+            targetType: 'VEHICLE',
+            targetId: vehicle.id,
+            startDate: start,
+            endDate: end,
+            reason: String(reason || 'Scheduled Maintenance').trim() || 'Scheduled Maintenance',
+          })
+          .returning();
+
+        return created;
+      });
 
       res.status(201).json({ block });
     } catch (err) {
+      const bookingErr =
+        err instanceof BookingServiceError ? err : mapPostgresBookingError(err);
+      if (bookingErr) {
+        return res
+          .status(bookingErr.statusCode)
+          .json({ error: bookingErr.message, code: bookingErr.code });
+      }
       console.error('Owner availability block error:', err);
       res.status(500).json({ error: 'Unable to save availability block.' });
     }
@@ -3408,6 +3905,9 @@ app.post(
   async (req: AuthRequest, res) => {
     try {
       const bookingId = Number(req.params.id);
+      if (!Number.isInteger(bookingId) || bookingId <= 0) {
+        return res.status(400).json({ error: 'Invalid booking ID.' });
+      }
       const decision = String(req.body?.decision || '').toUpperCase();
       if (!['ACCEPTED', 'REJECTED'].includes(decision)) {
         return res.status(400).json({ error: 'Decision must be ACCEPTED or REJECTED.' });
@@ -3419,13 +3919,13 @@ app.post(
         .where(eq(vehicleOwners.userId, req.authUser!.id))
         .limit(1);
 
-      const [booking] = await db
+      const [initialBooking] = await db
         .select()
         .from(bookings)
         .where(eq(bookings.id, bookingId))
         .limit(1);
 
-      if (!booking || !booking.vehicleId || !owner) {
+      if (!initialBooking || !initialBooking.vehicleId || !owner) {
         return res.status(404).json({ error: 'Rental booking not found.' });
       }
 
@@ -3435,45 +3935,33 @@ app.post(
         });
       }
 
-      const [vehicle] = await db
+      const [initialVehicle] = await db
         .select()
         .from(vehicles)
-        .where(eq(vehicles.id, booking.vehicleId))
+        .where(eq(vehicles.id, initialBooking.vehicleId))
         .limit(1);
 
-      if (!vehicle || vehicle.ownerId !== owner.id) {
+      if (!initialVehicle || initialVehicle.ownerId !== owner.id) {
         return res.status(403).json({ error: 'Unauthorized.' });
       }
 
-      if (['CANCELLED', 'COMPLETED', 'REFUNDED'].includes(booking.status)) {
+      if (!['PENDING', 'AWAITING_PAYMENT', 'CONFIRMED'].includes(initialBooking.status)) {
         return res.status(400).json({
-          error: `Cannot update decision for a ${booking.status.toLowerCase()} booking.`,
+          error: `Cannot update decision for a ${initialBooking.status.toLowerCase()} booking.`,
         });
       }
 
-      if (booking.ownerDecision !== 'PENDING') {
+      if (initialBooking.ownerDecision !== 'PENDING') {
         return res.status(409).json({
-          error: `Rental request was already ${booking.ownerDecision?.toLowerCase()}.`,
+          error: `Rental request was already ${initialBooking.ownerDecision?.toLowerCase()}.`,
         });
-      }
-
-      if (decision === 'ACCEPTED') {
-        const conflict = await checkAvailabilityConflicts({
-          vehicleId: vehicle.id,
-          startDate: booking.startDate,
-          endDate: booking.endDate,
-          excludeBookingId: booking.id,
-        });
-        if (conflict) {
-          return res.status(409).json({ error: conflict });
-        }
       }
 
       if (decision === 'REJECTED') {
         const refundResult = await paymentLifecycle.refundPaidBooking({
-          bookingId: booking.id,
+          bookingId: initialBooking.id,
           actorUserId: req.authUser!.id,
-          reason: `Vehicle owner rejected rental for ${vehicle.year} ${vehicle.make} ${vehicle.model}`,
+          reason: `Vehicle owner rejected rental for ${initialVehicle.year} ${initialVehicle.make} ${initialVehicle.model}`,
           overrides: { ownerDecision: 'REJECTED' },
         });
         if (refundResult.refunded) {
@@ -3481,9 +3969,84 @@ app.post(
         }
       }
 
-      const nextStatus = decision === 'REJECTED' ? 'CANCELLED' : booking.status;
-
       const updated = await db.transaction(async (tx) => {
+        const [vehicle] = await tx
+          .select()
+          .from(vehicles)
+          .where(eq(vehicles.id, initialVehicle.id))
+          .for('update')
+          .limit(1);
+
+        if (!vehicle || vehicle.ownerId !== owner.id) {
+          throw new BookingServiceError(403, 'FORBIDDEN', 'Unauthorized.');
+        }
+
+        const [booking] = await tx
+          .select()
+          .from(bookings)
+          .where(eq(bookings.id, bookingId))
+          .for('update')
+          .limit(1);
+
+        if (!booking || booking.vehicleId !== vehicle.id) {
+          throw new BookingServiceError(
+            404,
+            'BOOKING_NOT_FOUND',
+            'Rental booking not found.'
+          );
+        }
+
+        if (!['PENDING', 'AWAITING_PAYMENT', 'CONFIRMED'].includes(booking.status)) {
+          throw new BookingValidationError(
+            `Cannot update decision for a ${booking.status.toLowerCase()} booking.`,
+            'INVALID_STATUS_TRANSITION'
+          );
+        }
+
+        if (booking.ownerDecision !== 'PENDING') {
+          throw new BookingConflictError(
+            `Rental request was already ${booking.ownerDecision?.toLowerCase()}.`,
+            'DECISION_ALREADY_RECORDED'
+          );
+        }
+
+        if (decision === 'ACCEPTED') {
+          const conflict = await checkAvailabilityConflicts(
+            {
+              vehicleId: vehicle.id,
+              startDate: booking.startDate,
+              endDate: booking.endDate,
+              excludeBookingId: booking.id,
+              lockRows: true,
+            },
+            tx as unknown as typeof db
+          );
+          if (conflict) {
+            throw new BookingConflictError(conflict, 'VEHICLE_UNAVAILABLE');
+          }
+        } else {
+          const [paidCheck] = await tx
+            .select({ id: payments.id })
+            .from(payments)
+            .where(
+              and(
+                eq(payments.bookingId, booking.id),
+                inArray(payments.status, ['PAID', 'REFUND_PENDING'])
+              )
+            )
+            .for('update')
+            .limit(1);
+          if (paidCheck) {
+            throw new BookingConflictError(
+              'Payment was finalized concurrently. Please retry declining so the customer refund can be processed.',
+              'PAYMENT_CONCURRENCY_CONFLICT'
+            );
+          }
+          assertValidBookingTransition(booking.status, 'CANCELLED');
+        }
+
+        const nextStatus = decision === 'REJECTED' ? 'CANCELLED' : booking.status;
+
         const [row] = await tx
           .update(bookings)
           .set({
@@ -3527,6 +4090,13 @@ app.post(
       if (err instanceof PaymentServiceError) {
         return res.status(err.statusCode).json({ error: err.message, code: err.code });
       }
+      const bookingErr =
+        err instanceof BookingServiceError ? err : mapPostgresBookingError(err);
+      if (bookingErr) {
+        return res
+          .status(bookingErr.statusCode)
+          .json({ error: bookingErr.message, code: bookingErr.code });
+      }
       console.error('Owner booking decision error:', err);
       res.status(500).json({ error: 'Unable to update rental decision.' });
     }
@@ -3535,10 +4105,45 @@ app.post(
 
 // ---------------- ADMIN DASHBOARD ----------------
 
+const adminIpFloodRateLimit = createRateLimitMiddleware({
+  limiter: adminApiRateLimiter,
+  scope: 'ip-flood',
+  windowMs: 60 * 1000,
+  maxHits: 120,
+  message: 'Too many admin API requests. Please wait a moment and try again.',
+});
+
+const adminReadRateLimit = createRateLimitMiddleware({
+  limiter: adminApiRateLimiter,
+  scope: 'read',
+  windowMs: 60 * 1000,
+  maxHits: 60,
+  message: 'Too many admin dashboard requests. Please wait a moment.',
+});
+
+const adminMutationRateLimit = createRateLimitMiddleware({
+  limiter: adminApiRateLimiter,
+  scope: 'mutation',
+  windowMs: 5 * 60 * 1000,
+  maxHits: 30,
+  message: 'Too many administrative changes in a short period. Please wait before retrying.',
+});
+
+const adminSensitiveRateLimit = createRateLimitMiddleware({
+  limiter: adminApiRateLimiter,
+  scope: 'sensitive',
+  windowMs: 5 * 60 * 1000,
+  maxHits: 10,
+  message: 'Too many sensitive administrative requests. Please wait before retrying.',
+});
+
+app.use('/api/admin', adminIpFloodRateLimit);
+
 app.get(
   '/api/admin/overview',
   requireAuth,
   requireRole('ADMIN'),
+  adminReadRateLimit,
   async (_req: AuthRequest, res) => {
     try {
       const [customerCount] = await db
@@ -3667,6 +4272,7 @@ app.post(
   '/api/admin/drivers/:id/verify',
   requireAuth,
   requireRole('ADMIN'),
+  adminMutationRateLimit,
   async (req: AuthRequest, res) => {
     try {
       const driverId = Number(req.params.id);
@@ -3726,6 +4332,7 @@ app.post(
   '/api/admin/owners/:id/verify',
   requireAuth,
   requireRole('ADMIN'),
+  adminMutationRateLimit,
   async (req: AuthRequest, res) => {
     try {
       const ownerId = Number(req.params.id);
@@ -3778,6 +4385,7 @@ app.post(
   '/api/admin/vehicles/:id/approve',
   requireAuth,
   requireRole('ADMIN'),
+  adminMutationRateLimit,
   async (req: AuthRequest, res) => {
     try {
       const vehicleId = Number(req.params.id);
@@ -3844,10 +4452,41 @@ app.patch(
   '/api/admin/bookings/:id',
   requireAuth,
   requireRole('ADMIN'),
+  adminMutationRateLimit,
   async (req: AuthRequest, res) => {
     try {
       const bookingId = Number(req.params.id);
+      if (!Number.isInteger(bookingId) || bookingId <= 0) {
+        return res.status(400).json({ error: 'Invalid booking ID.' });
+      }
       const { status, disputeStatus, note } = req.body ?? {};
+
+      const normalizedStatus =
+        status !== undefined && status !== null && String(status).trim() !== ''
+          ? String(status).trim().toUpperCase()
+          : undefined;
+      if (normalizedStatus !== undefined && !isValidBookingStatus(normalizedStatus)) {
+        return res.status(400).json({
+          error: `Invalid booking status "${status}".`,
+          code: 'INVALID_BOOKING_STATUS',
+        });
+      }
+
+      const normalizedDispute =
+        disputeStatus !== undefined &&
+        disputeStatus !== null &&
+        String(disputeStatus).trim() !== ''
+          ? String(disputeStatus).trim().toUpperCase()
+          : undefined;
+      if (
+        normalizedDispute !== undefined &&
+        !(DISPUTE_STATUSES as readonly string[]).includes(normalizedDispute)
+      ) {
+        return res.status(400).json({
+          error: `Invalid dispute status "${disputeStatus}".`,
+          code: 'INVALID_DISPUTE_STATUS',
+        });
+      }
 
       const [existing] = await db
         .select()
@@ -3859,8 +4498,12 @@ app.patch(
         return res.status(404).json({ error: 'Booking not found.' });
       }
 
-      const nextStatus = status || existing.status;
-      const nextDispute = disputeStatus || existing.disputeStatus;
+      const nextStatus = normalizedStatus ?? existing.status;
+      const nextDispute = normalizedDispute ?? existing.disputeStatus;
+
+      if (nextStatus !== existing.status) {
+        assertValidBookingTransition(existing.status, nextStatus);
+      }
 
       if (nextStatus === 'REFUNDED' && existing.status !== 'REFUNDED') {
         const refundResult = await paymentLifecycle.refundPaidBooking({
@@ -3871,8 +4514,8 @@ app.patch(
               ? note.trim()
               : 'Admin initiated refund',
           overrides:
-            disputeStatus && disputeStatus !== existing.disputeStatus
-              ? { disputeStatus: String(disputeStatus) }
+            nextDispute && nextDispute !== existing.disputeStatus
+              ? { disputeStatus: String(nextDispute) }
               : undefined,
         });
 
@@ -3887,23 +4530,60 @@ app.patch(
       }
 
       const [updated] = await db.transaction(async (tx) => {
+        const [locked] = await tx
+          .select()
+          .from(bookings)
+          .where(eq(bookings.id, bookingId))
+          .for('update')
+          .limit(1);
+
+        if (!locked) {
+          throw new BookingServiceError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
+        }
+
+        const lockedNextStatus = normalizedStatus ?? locked.status;
+        const lockedNextDispute = normalizedDispute ?? locked.disputeStatus;
+
+        if (lockedNextStatus !== locked.status) {
+          assertValidBookingTransition(locked.status, lockedNextStatus);
+          if (isActiveBookingStatus(lockedNextStatus) && !isActiveBookingStatus(locked.status)) {
+            const conflict = await checkAvailabilityConflicts(
+              {
+                driverId: locked.driverId,
+                vehicleId: locked.vehicleId,
+                startDate: locked.startDate,
+                endDate: locked.endDate,
+                excludeBookingId: locked.id,
+                lockRows: true,
+              },
+              tx as unknown as typeof db
+            );
+            if (conflict) {
+              throw new BookingConflictError(conflict, 'BOOKING_CONFLICT');
+            }
+          }
+        }
+
         const rows = await tx
           .update(bookings)
           .set({
-            status: nextStatus,
-            disputeStatus: nextDispute,
+            status: lockedNextStatus,
+            disputeStatus: lockedNextDispute,
             updatedAt: new Date(),
           })
           .where(eq(bookings.id, bookingId))
           .returning();
 
-        if (nextStatus !== existing.status) {
+        if (lockedNextStatus !== locked.status) {
           await tx.insert(bookingStatusLogs).values({
             bookingId,
-            fromStatus: existing.status,
-            toStatus: nextStatus,
+            fromStatus: locked.status,
+            toStatus: lockedNextStatus,
             changedByUserId: req.authUser!.id,
-            note: note || `Admin updated booking status to ${nextStatus}.`,
+            note:
+              typeof note === 'string' && note.trim()
+                ? note.trim()
+                : `Admin updated booking status to ${lockedNextStatus}.`,
           });
         }
 
@@ -3915,6 +4595,13 @@ app.patch(
       if (err instanceof PaymentServiceError) {
         return res.status(err.statusCode).json({ error: err.message, code: err.code });
       }
+      const bookingErr =
+        err instanceof BookingServiceError ? err : mapPostgresBookingError(err);
+      if (bookingErr) {
+        return res
+          .status(bookingErr.statusCode)
+          .json({ error: bookingErr.message, code: bookingErr.code });
+      }
       console.error('Admin booking update error:', err);
       res.status(500).json({ error: 'Unable to update booking.' });
     }
@@ -3925,6 +4612,7 @@ app.post(
   '/api/admin/bookings/:id/refund',
   requireAuth,
   requireRole('ADMIN'),
+  adminSensitiveRateLimit,
   async (req: AuthRequest, res) => {
     try {
       const bookingId = Number(req.params.id);
@@ -3964,6 +4652,7 @@ app.patch(
   '/api/admin/users/:id',
   requireAuth,
   requireRole('ADMIN'),
+  adminSensitiveRateLimit,
   async (req: AuthRequest, res) => {
     try {
       const userId = Number(req.params.id);
@@ -3996,6 +4685,29 @@ app.patch(
           isActive: users.isActive,
         });
 
+      if (updated.isActive === false || updated.role !== existing.role) {
+        await sessionService.revokeAllUserSessions(
+          userId,
+          updated.isActive ? 'ADMIN_ROLE_CHANGED' : 'ADMIN_DEACTIVATED'
+        );
+      }
+
+      if (updated.role !== existing.role) {
+        await adminBootstrapService.recordAdminRoleChange({
+          actorUserId: req.authUser!.id,
+          actorEmail: req.authUser!.email,
+          targetUserId: updated.id,
+          targetEmail: updated.email,
+          fromRole: existing.role,
+          toRole: updated.role,
+          ipAddress: getClientIp(req),
+          userAgent:
+            typeof req.headers['user-agent'] === 'string'
+              ? req.headers['user-agent']
+              : null,
+        });
+      }
+
       res.json({ user: updated });
     } catch (err) {
       console.error('Admin update user error:', err);
@@ -4004,10 +4716,69 @@ app.patch(
   }
 );
 
+app.get(
+  '/api/admin/bootstrap/status',
+  requireAuth,
+  requireRole('ADMIN'),
+  adminSensitiveRateLimit,
+  async (_req: AuthRequest, res) => {
+    try {
+      const status = await adminBootstrapService.getStatus();
+      res.json(status);
+    } catch (err) {
+      console.error('Get admin bootstrap status error:', err);
+      res.status(500).json({ error: 'Unable to inspect bootstrap status.' });
+    }
+  }
+);
+
+app.post(
+  '/api/admin/bootstrap/deactivate',
+  requireAuth,
+  requireRole('ADMIN'),
+  adminSensitiveRateLimit,
+  async (req: AuthRequest, res) => {
+    try {
+      const result = await adminBootstrapService.deactivateBootstrap({
+        actorUserId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        reason:
+          typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+        ipAddress: getClientIp(req),
+        userAgent:
+          typeof req.headers['user-agent'] === 'string'
+            ? req.headers['user-agent']
+            : null,
+      });
+      res.json({ success: true, ...result });
+    } catch (err) {
+      console.error('Deactivate admin bootstrap error:', err);
+      res.status(500).json({ error: 'Unable to deactivate bootstrap provisioning.' });
+    }
+  }
+);
+
+app.get(
+  '/api/admin/audit-logs',
+  requireAuth,
+  requireRole('ADMIN'),
+  adminSensitiveRateLimit,
+  async (_req: AuthRequest, res) => {
+    try {
+      const status = await adminBootstrapService.getStatus();
+      res.json({ logs: status.recentAuditLogs });
+    } catch (err) {
+      console.error('Get admin audit logs error:', err);
+      res.status(500).json({ error: 'Unable to load admin audit logs.' });
+    }
+  }
+);
+
 app.patch(
   '/api/admin/settings/commission',
   requireAuth,
   requireRole('ADMIN'),
+  adminSensitiveRateLimit,
   async (req: AuthRequest, res) => {
     try {
       const rate = Number(req.body?.commissionRatePct);

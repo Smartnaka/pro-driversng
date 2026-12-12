@@ -61,7 +61,9 @@ interface AuthContextValue {
     yearsExperience?: number;
   }) => Promise<AppUser>;
   refreshUser: () => Promise<void>;
+  rotateSession: () => Promise<void>;
   logout: () => Promise<void>;
+  logoutAll: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
@@ -84,35 +86,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState<boolean>(true);
   const [sessionExpired, setSessionExpired] = useState<boolean>(false);
 
-  // Session token stored strictly in React/JS memory (never localStorage)
-  const memoryTokenRef = useRef<string | null>(null);
-  const firebaseUserRef = useRef<FirebaseUser | null>(null);
   const googleLoginInFlightRef = useRef<boolean>(false);
   const hadActiveSessionRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
 
   const clearSessionExpired = useCallback(() => {
     setSessionExpired(false);
   }, []);
 
-  const getBearerToken = useCallback(async (): Promise<string | null> => {
-    if (memoryTokenRef.current) {
-      return memoryTokenRef.current;
-    }
-    if (firebaseUserRef.current) {
-      return await firebaseUserRef.current.getIdToken();
-    }
-    return null;
-  }, []);
-
   useEffect(() => {
-    registerTokenGetter(getBearerToken);
-  }, [getBearerToken]);
+    registerTokenGetter(null);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     registerSessionExpiredHandler((err) => {
       const wasActive = hadActiveSessionRef.current;
-      memoryTokenRef.current = null;
-      firebaseUserRef.current = null;
       hadActiveSessionRef.current = false;
       setUser(null);
       void firebaseSignOut(auth).catch(() => undefined);
@@ -134,32 +126,59 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [showToast]);
 
   const refreshUser = useCallback(async () => {
-    const token = await getBearerToken();
-    if (!token) {
-      hadActiveSessionRef.current = false;
-      setUser(null);
-      return;
-    }
     try {
       const data = await apiRequest<{ user: AppUser }>('/api/auth/me');
+      if (!mountedRef.current) return;
       hadActiveSessionRef.current = true;
       setSessionExpired(false);
       setUser(data.user);
     } catch {
-      memoryTokenRef.current = null;
+      if (!mountedRef.current) return;
       hadActiveSessionRef.current = false;
       setUser(null);
     }
-  }, [getBearerToken]);
+  }, []);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
-      firebaseUserRef.current = fbUser;
+    let cancelled = false;
+    let initialCookieChecked = false;
+    let initialMeSucceeded = false;
+
+    const hydrateFromServerSession = async (): Promise<boolean> => {
+      try {
+        const data = await apiRequest<{ user: AppUser }>('/api/auth/me');
+        if (cancelled) return false;
+        hadActiveSessionRef.current = true;
+        setSessionExpired(false);
+        setUser(data.user);
+        initialMeSucceeded = true;
+        return true;
+      } catch {
+        if (!cancelled) {
+          hadActiveSessionRef.current = false;
+          setUser(null);
+        }
+        return false;
+      } finally {
+        initialCookieChecked = true;
+      }
+    };
+
+    const cookieCheckPromise = hydrateFromServerSession();
+
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser: FirebaseUser | null) => {
+      if (cancelled) return;
       if (googleLoginInFlightRef.current) {
         setLoading(false);
         return;
       }
-      if (fbUser && !memoryTokenRef.current) {
+
+      if (!initialCookieChecked) {
+        await cookieCheckPromise;
+      }
+      if (cancelled) return;
+
+      if (!initialMeSucceeded && fbUser) {
         try {
           const idToken = await fbUser.getIdToken();
           const data = await apiRequest<{ user: AppUser }>(
@@ -170,21 +189,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               body: JSON.stringify({}),
             }
           );
-          hadActiveSessionRef.current = true;
-          setSessionExpired(false);
-          setUser(data.user);
+          if (!cancelled) {
+            hadActiveSessionRef.current = true;
+            setSessionExpired(false);
+            setUser(data.user);
+          }
         } catch {
-          hadActiveSessionRef.current = false;
-          setUser(null);
+          if (!cancelled) {
+            hadActiveSessionRef.current = false;
+            setUser(null);
+          }
         }
-      } else if (!fbUser && !memoryTokenRef.current) {
-        hadActiveSessionRef.current = false;
-        setUser(null);
       }
-      setLoading(false);
+
+      if (!cancelled) {
+        setLoading(false);
+      }
     });
 
-    return () => unsubscribe();
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, []);
 
   const loginWithGoogle = useCallback(async (requestedRole?: string) => {
@@ -199,8 +225,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     googleLoginInFlightRef.current = true;
     try {
       const cred = await signInWithPopup(auth, googleAuthProvider);
-      firebaseUserRef.current = cred.user;
-      memoryTokenRef.current = null;
       const idToken = await cred.user.getIdToken();
       const data = await apiRequest<{ user: AppUser }>('/api/auth/firebase-sync', {
         method: 'POST',
@@ -219,14 +243,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const loginWithPassword = useCallback(async (email: string, password: string) => {
-    const data = await apiRequest<{ token: string; user: AppUser }>(
+    const data = await apiRequest<{ user: AppUser }>(
       '/api/auth/login',
       {
         method: 'POST',
         body: JSON.stringify({ email, password }),
       }
     );
-    memoryTokenRef.current = data.token;
+    void firebaseSignOut(auth).catch(() => undefined);
     hadActiveSessionRef.current = true;
     setSessionExpired(false);
     setUser(data.user);
@@ -245,14 +269,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       companyName?: string;
       yearsExperience?: number;
     }) => {
-      const data = await apiRequest<{ token: string; user: AppUser }>(
+      const data = await apiRequest<{ user: AppUser }>(
         '/api/auth/register',
         {
           method: 'POST',
           body: JSON.stringify(payload),
         }
       );
-      memoryTokenRef.current = data.token;
+      void firebaseSignOut(auth).catch(() => undefined);
       hadActiveSessionRef.current = true;
       setSessionExpired(false);
       setUser(data.user);
@@ -261,12 +285,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const rotateSession = useCallback(async () => {
+    const data = await apiRequest<{ user: AppUser }>('/api/auth/session/rotate', {
+      method: 'POST',
+    });
+    if (!mountedRef.current) return;
+    hadActiveSessionRef.current = true;
+    setSessionExpired(false);
+    setUser(data.user);
+  }, []);
+
   const logout = useCallback(async () => {
-    memoryTokenRef.current = null;
-    firebaseUserRef.current = null;
     hadActiveSessionRef.current = false;
     setSessionExpired(false);
     setUser(null);
+    await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
+    await firebaseSignOut(auth).catch(() => undefined);
+  }, []);
+
+  const logoutAll = useCallback(async () => {
+    hadActiveSessionRef.current = false;
+    setSessionExpired(false);
+    setUser(null);
+    await apiRequest('/api/auth/logout-all', { method: 'POST' }).catch(() => undefined);
     await firebaseSignOut(auth).catch(() => undefined);
   }, []);
 
@@ -281,7 +322,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         loginWithPassword,
         registerAccount,
         refreshUser,
+        rotateSession,
         logout,
+        logoutAll,
       }}
     >
       {children}

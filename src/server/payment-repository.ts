@@ -9,7 +9,11 @@ import {
   vehicleOwners,
   vehicles,
 } from '../db/schema.ts';
-import { createNotification } from './bookings.ts';
+import {
+  createNotification,
+  isValidBookingStatus,
+  isValidBookingTransition,
+} from './bookings.ts';
 import {
   type BookingRefundOverrides,
   type PaymentRepository,
@@ -210,7 +214,8 @@ export class DrizzlePaymentRepository implements PaymentRepository {
         .returning();
 
       const nextStatus =
-        booking.status === 'AWAITING_PAYMENT' || booking.status === 'PENDING'
+        isValidBookingStatus(booking.status) &&
+        isValidBookingTransition(booking.status, 'CONFIRMED')
           ? 'CONFIRMED'
           : booking.status;
 

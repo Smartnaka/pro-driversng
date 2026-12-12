@@ -1,4 +1,12 @@
 import crypto from 'node:crypto';
+import { and, desc, eq, gt, isNull, lt } from 'drizzle-orm';
+import { db as defaultDb } from '../db/index.ts';
+import { passwordResetTokens, userSessions, users } from '../db/schema.ts';
+import {
+  getSessionSecret,
+  isProductionRuntime,
+  MIN_PRODUCTION_SESSION_SECRET_LENGTH,
+} from './auth.ts';
 import {
   AUTH_ERROR_CODES,
   isValidEmailFormat,
@@ -8,9 +16,22 @@ import {
   type AuthFieldErrors,
 } from './auth-errors.ts';
 import type { MailTransport } from './mailer.ts';
+import {
+  RateLimitError,
+  SharedRateLimiter,
+  type SharedRateLimiterOptions,
+} from './rate-limit.ts';
 
+export { RateLimitError };
+
+export const RESET_TOKEN_BYTES = 16; // 128 bits of CSPRNG entropy
+export const RESET_TOKEN_BITS = RESET_TOKEN_BYTES * 8;
+export const RESET_TOKEN_HEX_LENGTH = RESET_TOKEN_BYTES * 2;
 export const RESET_CODE_TTL_MINUTES = 15;
 export const RESET_MAX_CONFIRM_FAILURES = 5;
+
+const DUMMY_TOKEN_HASH = '0'.repeat(64);
+const RESET_CODE_FORMAT_RE = new RegExp(`^[0-9A-F]{${RESET_TOKEN_HEX_LENGTH}}$`);
 
 export interface ResetUserRecord {
   id: number;
@@ -23,6 +44,7 @@ export interface ResetTokenRecord {
   id: number;
   userId: number;
   tokenHash: string;
+  attemptCount?: number;
   expiresAt: Date;
   usedAt: Date | null;
   createdAt: Date;
@@ -30,7 +52,7 @@ export interface ResetTokenRecord {
 
 export interface PasswordResetRepository {
   findUserByEmail(email: string): Promise<ResetUserRecord | null>;
-  invalidateUnusedTokensForUser(userId: number): Promise<void>;
+  invalidateUnusedTokensForUser(userId: number, now?: Date): Promise<void>;
   insertResetToken(params: {
     userId: number;
     tokenHash: string;
@@ -40,23 +62,18 @@ export interface PasswordResetRepository {
     userId: number,
     tokenHash: string
   ): Promise<ResetTokenRecord | null>;
+  recordFailedAttemptForUser?(params: {
+    userId: number;
+    maxAttempts: number;
+    now?: Date;
+  }): Promise<{ attempts: number; invalidated: boolean }>;
   consumeTokenAndUpdatePassword(params: {
     userId: number;
     tokenId: number;
     passwordHash: string;
-  }): Promise<void>;
-}
-
-export class RateLimitError extends Error {
-  readonly statusCode = 429;
-  readonly code: AuthErrorCode = AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS;
-  readonly retryAfterSeconds: number;
-
-  constructor(message: string, retryAfterSeconds: number) {
-    super(message);
-    this.name = 'RateLimitError';
-    this.retryAfterSeconds = Math.max(1, Math.ceil(retryAfterSeconds));
-  }
+    now?: Date;
+    maxAttempts?: number;
+  }): Promise<boolean | void>;
 }
 
 export class ResetValidationError extends Error {
@@ -78,122 +95,43 @@ export class ResetValidationError extends Error {
   }
 }
 
-interface ThrottleBucket {
-  timestamps: number[];
-  lastHitAt: number;
+/**
+ * Shared sliding-window rate limiter backed by PostgreSQL (`PostgresRateLimitStore`).
+ */
+export class ResetRateLimiter extends SharedRateLimiter {
+  constructor(options?: SharedRateLimiterOptions) {
+    super({
+      keyPrefix: options?.keyPrefix ?? 'pwreset',
+      store: options?.store,
+      nowFn: options?.nowFn,
+    });
+  }
 }
 
-/**
- * In-memory bounded sliding-window rate limiter keyed by IP and normalized email.
- */
-export class ResetRateLimiter {
-  private buckets = new Map<string, ThrottleBucket>();
-  private readonly maxEntries: number;
-  private readonly nowFn: () => number;
-
-  constructor(options?: { maxEntries?: number; nowFn?: () => number }) {
-    this.maxEntries = options?.maxEntries ?? 10_000;
-    this.nowFn = options?.nowFn ?? (() => Date.now());
-  }
-
-  private getOrCreate(key: string, now: number, windowMs: number): ThrottleBucket {
-    if (this.buckets.size > this.maxEntries) {
-      // Evict stale entries first
-      for (const [k, b] of this.buckets.entries()) {
-        if (now - b.lastHitAt > windowMs) {
-          this.buckets.delete(k);
-        }
-        if (this.buckets.size <= this.maxEntries * 0.8) break;
-      }
-      if (this.buckets.size > this.maxEntries) {
-        const oldestKey = this.buckets.keys().next().value;
-        if (oldestKey) this.buckets.delete(oldestKey);
-      }
+export function getResetTokenSecret(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.PASSWORD_RESET_SECRET?.trim() || '';
+  if (configured) {
+    if (
+      isProductionRuntime(env) &&
+      configured.length < MIN_PRODUCTION_SESSION_SECRET_LENGTH
+    ) {
+      throw new Error(
+        `PASSWORD_RESET_SECRET must be set to at least ${MIN_PRODUCTION_SESSION_SECRET_LENGTH} characters in production.`
+      );
     }
-
-    const existing = this.buckets.get(key);
-    if (!existing) {
-      const created: ThrottleBucket = { timestamps: [], lastHitAt: now };
-      this.buckets.set(key, created);
-      return created;
-    }
-
-    existing.timestamps = existing.timestamps.filter((t) => now - t < windowMs);
-    return existing;
+    return configured;
   }
-
-  checkAndRecord(params: {
-    key: string;
-    windowMs: number;
-    maxHits: number;
-    cooldownMs?: number;
-    message: string;
-  }): void {
-    const now = this.nowFn();
-    const bucket = this.getOrCreate(params.key, now, params.windowMs);
-
-    if (params.cooldownMs && bucket.timestamps.length > 0) {
-      const elapsed = now - bucket.lastHitAt;
-      if (elapsed < params.cooldownMs) {
-        const retrySec = (params.cooldownMs - elapsed) / 1000;
-        throw new RateLimitError(params.message, retrySec);
-      }
-    }
-
-    if (bucket.timestamps.length >= params.maxHits) {
-      const oldest = bucket.timestamps[0];
-      const retrySec = (params.windowMs - (now - oldest)) / 1000;
-      throw new RateLimitError(params.message, retrySec);
-    }
-
-    bucket.timestamps.push(now);
-    bucket.lastHitAt = now;
-  }
-
-  recordFailure(params: {
-    key: string;
-    windowMs: number;
-    maxFailures: number;
-  }): { locked: boolean; count: number; retryAfterSeconds: number } {
-    const now = this.nowFn();
-    const bucket = this.getOrCreate(params.key, now, params.windowMs);
-    bucket.timestamps.push(now);
-    bucket.lastHitAt = now;
-    const locked = bucket.timestamps.length >= params.maxFailures;
-    const oldest = bucket.timestamps[0] ?? now;
-    const retryAfterSeconds = Math.max(
-      1,
-      Math.ceil((params.windowMs - (now - oldest)) / 1000)
-    );
-    return { locked, count: bucket.timestamps.length, retryAfterSeconds };
-  }
-
-  assertNotLocked(params: {
-    key: string;
-    windowMs: number;
-    maxFailures: number;
-    message: string;
-  }): void {
-    const now = this.nowFn();
-    const bucket = this.buckets.get(params.key);
-    if (!bucket) return;
-    bucket.timestamps = bucket.timestamps.filter((t) => now - t < params.windowMs);
-    if (bucket.timestamps.length >= params.maxFailures) {
-      const oldest = bucket.timestamps[0] ?? now;
-      const retrySec = (params.windowMs - (now - oldest)) / 1000;
-      throw new RateLimitError(params.message, retrySec);
-    }
-  }
-
-  clear(key: string): void {
-    this.buckets.delete(key);
-  }
+  return getSessionSecret(env);
 }
 
 export function generateResetCode(): string {
-  // 8 random bytes = 64 bits of entropy (16 hex characters, formatted XXXX-XXXX-XXXX-XXXX)
-  const raw = crypto.randomBytes(8).toString('hex').toUpperCase();
-  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}-${raw.slice(12, 16)}`;
+  // 16 random bytes = 128 bits of CSPRNG entropy (32 uppercase hex chars grouped in 4s)
+  const raw = crypto.randomBytes(RESET_TOKEN_BYTES).toString('hex').toUpperCase();
+  const groups: string[] = [];
+  for (let i = 0; i < raw.length; i += 4) {
+    groups.push(raw.slice(i, i + 4));
+  }
+  return groups.join('-');
 }
 
 export function normalizeResetCodeInput(code: string): string {
@@ -203,39 +141,271 @@ export function normalizeResetCodeInput(code: string): string {
     .replace(/[\s-]+/g, '');
 }
 
-export function hashResetCode(rawCode: string): string {
+export function isValidResetCodeFormat(code: string): boolean {
+  return RESET_CODE_FORMAT_RE.test(normalizeResetCodeInput(code));
+}
+
+export function hashResetCode(rawCode: string, secretOverride?: string): string {
   const normalized = normalizeResetCodeInput(rawCode);
-  return crypto.createHash('sha256').update(normalized).digest('hex');
+  const secret = secretOverride ?? getResetTokenSecret();
+  const derivedKey = crypto
+    .createHmac('sha256', secret)
+    .update('prodrivers:password-reset-token-key:v2')
+    .digest();
+  return crypto
+    .createHmac('sha256', derivedKey)
+    .update(`v2:${normalized}`)
+    .digest('hex');
+}
+
+export function timingSafeEqualHex(a: string, b: string): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  if (a.length !== b.length || a.length === 0 || a.length % 2 !== 0) return false;
+  if (!/^[0-9a-f]+$/i.test(a) || !/^[0-9a-f]+$/i.test(b)) return false;
+  const bufA = Buffer.from(a, 'hex');
+  const bufB = Buffer.from(b, 'hex');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function verifyResetCodeHash(
+  rawCode: string,
+  storedHash: string,
+  secretOverride?: string
+): boolean {
+  const computed = hashResetCode(rawCode, secretOverride);
+  return timingSafeEqualHex(computed, storedHash);
+}
+
+export class DrizzlePasswordResetRepository implements PasswordResetRepository {
+  private readonly db: typeof defaultDb;
+
+  constructor(dbInstance: typeof defaultDb = defaultDb) {
+    this.db = dbInstance;
+  }
+
+  async findUserByEmail(email: string): Promise<ResetUserRecord | null> {
+    const [row] = await this.db
+      .select({
+        id: users.id,
+        email: users.email,
+        fullName: users.fullName,
+        isActive: users.isActive,
+      })
+      .from(users)
+      .where(eq(users.email, email))
+      .limit(1);
+    return row ?? null;
+  }
+
+  async invalidateUnusedTokensForUser(
+    userId: number,
+    now: Date = new Date()
+  ): Promise<void> {
+    await this.db
+      .update(passwordResetTokens)
+      .set({ usedAt: now })
+      .where(
+        and(
+          eq(passwordResetTokens.userId, userId),
+          isNull(passwordResetTokens.usedAt)
+        )
+      );
+  }
+
+  async insertResetToken(params: {
+    userId: number;
+    tokenHash: string;
+    expiresAt: Date;
+  }): Promise<ResetTokenRecord> {
+    const [inserted] = await this.db
+      .insert(passwordResetTokens)
+      .values({
+        userId: params.userId,
+        tokenHash: params.tokenHash,
+        attemptCount: 0,
+        expiresAt: params.expiresAt,
+      })
+      .returning();
+    return inserted;
+  }
+
+  async findLatestTokenForUser(
+    userId: number,
+    tokenHash: string
+  ): Promise<ResetTokenRecord | null> {
+    const [row] = await this.db
+      .select()
+      .from(passwordResetTokens)
+      .where(
+        and(
+          eq(passwordResetTokens.userId, userId),
+          eq(passwordResetTokens.tokenHash, tokenHash)
+        )
+      )
+      .orderBy(desc(passwordResetTokens.createdAt), desc(passwordResetTokens.id))
+      .limit(1);
+    if (!row || !timingSafeEqualHex(row.tokenHash, tokenHash)) {
+      timingSafeEqualHex(tokenHash, DUMMY_TOKEN_HASH);
+      return null;
+    }
+    return row;
+  }
+
+  async recordFailedAttemptForUser(params: {
+    userId: number;
+    maxAttempts: number;
+    now?: Date;
+  }): Promise<{ attempts: number; invalidated: boolean }> {
+    const effectiveNow = params.now ?? new Date();
+    return this.db.transaction(async (tx) => {
+      const activeTokens = await tx
+        .select({
+          id: passwordResetTokens.id,
+          attemptCount: passwordResetTokens.attemptCount,
+        })
+        .from(passwordResetTokens)
+        .where(
+          and(
+            eq(passwordResetTokens.userId, params.userId),
+            isNull(passwordResetTokens.usedAt),
+            gt(passwordResetTokens.expiresAt, effectiveNow)
+          )
+        )
+        .for('update');
+
+      let maxSeen = 0;
+      let invalidated = false;
+      for (const token of activeTokens) {
+        const nextAttempts = token.attemptCount + 1;
+        const shouldInvalidate = nextAttempts >= params.maxAttempts;
+        await tx
+          .update(passwordResetTokens)
+          .set({
+            attemptCount: nextAttempts,
+            ...(shouldInvalidate ? { usedAt: effectiveNow } : {}),
+          })
+          .where(eq(passwordResetTokens.id, token.id));
+        if (nextAttempts > maxSeen) maxSeen = nextAttempts;
+        if (shouldInvalidate) invalidated = true;
+      }
+
+      return { attempts: maxSeen, invalidated };
+    });
+  }
+
+  async consumeTokenAndUpdatePassword(params: {
+    userId: number;
+    tokenId: number;
+    passwordHash: string;
+    now?: Date;
+    maxAttempts?: number;
+  }): Promise<boolean> {
+    const effectiveNow = params.now ?? new Date();
+    const maxAttempts = params.maxAttempts ?? RESET_MAX_CONFIRM_FAILURES;
+
+    return this.db.transaction(async (tx) => {
+      const consumed = await tx
+        .update(passwordResetTokens)
+        .set({ usedAt: effectiveNow })
+        .where(
+          and(
+            eq(passwordResetTokens.id, params.tokenId),
+            eq(passwordResetTokens.userId, params.userId),
+            isNull(passwordResetTokens.usedAt),
+            gt(passwordResetTokens.expiresAt, effectiveNow),
+            lt(passwordResetTokens.attemptCount, maxAttempts)
+          )
+        )
+        .returning({ id: passwordResetTokens.id });
+
+      if (consumed.length === 0) {
+        return false;
+      }
+
+      await tx
+        .update(users)
+        .set({ passwordHash: params.passwordHash })
+        .where(eq(users.id, params.userId));
+
+      await tx
+        .update(passwordResetTokens)
+        .set({ usedAt: effectiveNow })
+        .where(
+          and(
+            eq(passwordResetTokens.userId, params.userId),
+            isNull(passwordResetTokens.usedAt)
+          )
+        );
+
+      await tx
+        .update(userSessions)
+        .set({
+          revokedAt: effectiveNow,
+          revokedReason: 'PASSWORD_RESET',
+          graceUntil: null,
+        })
+        .where(
+          and(eq(userSessions.userId, params.userId), isNull(userSessions.revokedAt))
+        );
+
+      return true;
+    });
+  }
 }
 
 export const GENERIC_RESET_RESPONSE_MESSAGE =
   'If an account exists for that email address, password reset instructions have been sent.';
+
+async function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return;
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 export class PasswordResetService {
   private readonly repo: PasswordResetRepository;
   private readonly mailer: MailTransport;
   private readonly hashPasswordFn: (password: string) => string;
   private readonly nowFn: () => number;
-  readonly limiter: ResetRateLimiter;
+  private readonly minResponseMs: number;
+  readonly limiter: SharedRateLimiter;
 
   constructor(params: {
     repo: PasswordResetRepository;
     mailer: MailTransport;
     hashPasswordFn: (password: string) => string;
-    limiter?: ResetRateLimiter;
+    limiter?: SharedRateLimiter;
     nowFn?: () => number;
+    minResponseMs?: number;
   }) {
     this.repo = params.repo;
     this.mailer = params.mailer;
     this.hashPasswordFn = params.hashPasswordFn;
-    this.limiter = params.limiter ?? new ResetRateLimiter();
+    this.limiter = params.limiter ?? new ResetRateLimiter({ nowFn: params.nowFn });
     this.nowFn = params.nowFn ?? (() => Date.now());
+    this.minResponseMs =
+      typeof params.minResponseMs === 'number'
+        ? Math.max(0, params.minResponseMs)
+        : params.nowFn
+          ? 0
+          : 25;
+  }
+
+  private async equalizeTiming(startedAtMs: number): Promise<void> {
+    if (this.minResponseMs <= 0) return;
+    const elapsed = performance.now() - startedAtMs;
+    const jitter = crypto.randomInt(0, 12);
+    const remaining = this.minResponseMs + jitter - elapsed;
+    if (remaining > 0) {
+      await sleepMs(remaining);
+    }
   }
 
   async requestReset(params: {
     email: string;
     clientIp: string;
   }): Promise<{ message: string }> {
+    const startedAtMs = performance.now();
     const normalizedEmail = normalizeEmailInput(params.email);
     if (!isValidEmailFormat(normalizedEmail)) {
       throw new ResetValidationError(
@@ -250,14 +420,14 @@ export class PasswordResetService {
 
     // Enforce IP & per-email throttling unconditionally before querying DB
     // so response timing / 429 behavior cannot enumerate whether an email exists.
-    this.limiter.checkAndRecord({
+    await this.limiter.checkAndRecord({
       key: `req:ip:${safeIp}`,
       windowMs: 15 * 60 * 1000,
       maxHits: 12,
       message: 'Too many attempts. Please try again later.',
     });
 
-    this.limiter.checkAndRecord({
+    await this.limiter.checkAndRecord({
       key: `req:email:${normalizedEmail}`,
       windowMs: 60 * 60 * 1000,
       maxHits: 4,
@@ -265,25 +435,39 @@ export class PasswordResetService {
       message: 'Please wait at least 60 seconds before requesting another reset code.',
     });
 
+    // Validate outbound transport availability in production before user lookup
+    // so an unconfigured mail transport cannot selectively fail only on real accounts.
+    if (isProductionRuntime() && !this.mailer.isConfigured) {
+      throw new Error(
+        'No outbound email transport configured (set RESEND_API_KEY, EMAIL_WEBHOOK_URL, or SMTP_HOST).'
+      );
+    }
+
+    // Clear prior confirmation lockout unconditionally on every valid-email reset request
+    // (protected by the 60s email cooldown above) so attackers cannot probe account
+    // existence by checking whether requesting a reset lifted a confirm lockout.
+    await this.limiter.clear(`confirm:fail:${normalizedEmail}`);
+
     const user = await this.repo.findUserByEmail(normalizedEmail);
+    const resetCode = generateResetCode();
+    const tokenHash = hashResetCode(resetCode);
+    const nowDate = new Date(this.nowFn());
+
     if (!user || !user.isActive) {
+      await this.equalizeTiming(startedAtMs);
       return { message: GENERIC_RESET_RESPONSE_MESSAGE };
     }
 
-    const resetCode = generateResetCode();
-    const tokenHash = hashResetCode(resetCode);
     const expiresAt = new Date(
       this.nowFn() + RESET_CODE_TTL_MINUTES * 60 * 1000
     );
 
-    await this.repo.invalidateUnusedTokensForUser(user.id);
+    await this.repo.invalidateUnusedTokensForUser(user.id, nowDate);
     await this.repo.insertResetToken({
       userId: user.id,
       tokenHash,
       expiresAt,
     });
-
-    this.limiter.clear(`confirm:fail:${normalizedEmail}`);
 
     await this.mailer.sendPasswordReset({
       to: user.email,
@@ -292,6 +476,7 @@ export class PasswordResetService {
       expiresInMinutes: RESET_CODE_TTL_MINUTES,
     });
 
+    await this.equalizeTiming(startedAtMs);
     return { message: GENERIC_RESET_RESPONSE_MESSAGE };
   }
 
@@ -305,6 +490,24 @@ export class PasswordResetService {
     const normalizedEmail = normalizeEmailInput(params.email);
     const normalizedCode = normalizeResetCodeInput(params.code);
     const newPassword = typeof params.newPassword === 'string' ? params.newPassword : '';
+    const safeIp = (params.clientIp || 'unknown').trim();
+
+    await this.limiter.assertNotLocked({
+      key: `confirm:ip:${safeIp}`,
+      windowMs: 15 * 60 * 1000,
+      maxFailures: 15,
+      message: 'Too many attempts. Please try again later.',
+    });
+
+    if (isValidEmailFormat(normalizedEmail)) {
+      await this.limiter.assertNotLocked({
+        key: `confirm:fail:${normalizedEmail}`,
+        windowMs: 15 * 60 * 1000,
+        maxFailures: RESET_MAX_CONFIRM_FAILURES,
+        message: 'Too many incorrect reset code attempts. Request a new reset code to continue.',
+      });
+    }
+
     const fieldErrors: AuthFieldErrors = {};
 
     if (!isValidEmailFormat(normalizedEmail)) {
@@ -343,62 +546,78 @@ export class PasswordResetService {
       throw new ResetValidationError(message, 400, code, fieldErrors);
     }
 
-    const safeIp = (params.clientIp || 'unknown').trim();
-
-    this.limiter.assertNotLocked({
-      key: `confirm:ip:${safeIp}`,
-      windowMs: 15 * 60 * 1000,
-      maxFailures: 15,
-      message: 'Too many attempts. Please try again later.',
-    });
-
-    this.limiter.assertNotLocked({
-      key: `confirm:fail:${normalizedEmail}`,
-      windowMs: 15 * 60 * 1000,
-      maxFailures: RESET_MAX_CONFIRM_FAILURES,
-      message: 'Too many incorrect reset code attempts. Request a new reset code to continue.',
-    });
-
+    const nowMs = this.nowFn();
+    const nowDate = new Date(nowMs);
     const user = await this.repo.findUserByEmail(normalizedEmail);
     const tokenHash = hashResetCode(normalizedCode);
+    const hasExpectedFormat = isValidResetCodeFormat(normalizedCode);
 
     const tokenRow =
-      user && user.isActive
+      user && user.isActive && hasExpectedFormat
         ? await this.repo.findLatestTokenForUser(user.id, tokenHash)
         : null;
 
+    if (!tokenRow) {
+      timingSafeEqualHex(tokenHash, DUMMY_TOKEN_HASH);
+    }
+
+    const isHashMatched = Boolean(
+      tokenRow && timingSafeEqualHex(tokenRow.tokenHash, tokenHash)
+    );
+    const isAlreadyUsed = Boolean(isHashMatched && tokenRow!.usedAt !== null);
+    const isAttemptExhausted = Boolean(
+      isHashMatched &&
+        (tokenRow!.attemptCount ?? 0) >= RESET_MAX_CONFIRM_FAILURES
+    );
     const isTokenExpired = Boolean(
       user &&
         user.isActive &&
-        tokenRow &&
-        tokenRow.usedAt === null &&
-        tokenRow.expiresAt.getTime() < this.nowFn()
+        isHashMatched &&
+        !isAlreadyUsed &&
+        !isAttemptExhausted &&
+        tokenRow!.expiresAt.getTime() <= nowMs
+    );
+    const isValidToken = Boolean(
+      user &&
+        user.isActive &&
+        isHashMatched &&
+        !isAlreadyUsed &&
+        !isAttemptExhausted &&
+        !isTokenExpired
     );
 
-    if (
-      !user ||
-      !user.isActive ||
-      !tokenRow ||
-      tokenRow.usedAt !== null ||
-      isTokenExpired
-    ) {
-      this.limiter.recordFailure({
+    if (!isValidToken) {
+      let dbInvalidated = false;
+      if (user && user.isActive && !isTokenExpired && this.repo.recordFailedAttemptForUser) {
+        const dbAttempt = await this.repo.recordFailedAttemptForUser({
+          userId: user.id,
+          maxAttempts: RESET_MAX_CONFIRM_FAILURES,
+          now: nowDate,
+        });
+        dbInvalidated = dbAttempt.invalidated;
+      }
+
+      await this.limiter.recordFailure({
         key: `confirm:ip:${safeIp}`,
         windowMs: 15 * 60 * 1000,
         maxFailures: 15,
       });
-      const emailFailures = this.limiter.recordFailure({
+      const emailFailures = await this.limiter.recordFailure({
         key: `confirm:fail:${normalizedEmail}`,
         windowMs: 15 * 60 * 1000,
         maxFailures: RESET_MAX_CONFIRM_FAILURES,
       });
-      if (emailFailures.locked && user) {
-        await this.repo.invalidateUnusedTokensForUser(user.id);
+
+      if (emailFailures.locked || dbInvalidated) {
+        if (user) {
+          await this.repo.invalidateUnusedTokensForUser(user.id, nowDate);
+        }
         throw new RateLimitError(
           'Too many incorrect reset code attempts. This reset code has been invalidated; request a new one.',
-          emailFailures.retryAfterSeconds
+          Math.max(emailFailures.retryAfterSeconds || 15 * 60, 1)
         );
       }
+
       if (isTokenExpired) {
         throw new ResetValidationError(
           'This reset code has expired. Request a new code to continue.',
@@ -407,6 +626,7 @@ export class PasswordResetService {
           { code: 'This reset code has expired. Request a new code.' }
         );
       }
+
       throw new ResetValidationError(
         'The reset code you entered is invalid. Check your email or request a new code.',
         400,
@@ -416,13 +636,24 @@ export class PasswordResetService {
     }
 
     const passwordHash = this.hashPasswordFn(newPassword);
-    await this.repo.consumeTokenAndUpdatePassword({
-      userId: user.id,
-      tokenId: tokenRow.id,
+    const consumed = await this.repo.consumeTokenAndUpdatePassword({
+      userId: user!.id,
+      tokenId: tokenRow!.id,
       passwordHash,
+      now: nowDate,
+      maxAttempts: RESET_MAX_CONFIRM_FAILURES,
     });
 
-    this.limiter.clear(`confirm:fail:${normalizedEmail}`);
+    if (consumed === false) {
+      throw new ResetValidationError(
+        'This reset code is invalid or has already been used.',
+        400,
+        AUTH_ERROR_CODES.INVALID_RESET_TOKEN,
+        { code: 'This reset code is invalid or has already been used.' }
+      );
+    }
+
+    await this.limiter.clear(`confirm:fail:${normalizedEmail}`);
     return { message: 'Password has been updated. You can now sign in.' };
   }
 }

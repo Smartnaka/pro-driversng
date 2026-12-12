@@ -4,7 +4,7 @@ import {
   isValidEmailFormat,
   normalizeEmailInput,
 } from './auth-errors.ts';
-import { ResetRateLimiter } from './password-reset.ts';
+import { SharedRateLimiter } from './rate-limit.ts';
 
 export const LOGIN_MAX_EMAIL_FAILURES = 5;
 export const LOGIN_MAX_IP_ATTEMPTS = 25;
@@ -20,10 +20,10 @@ export interface LoginUserRecord {
 }
 
 export class LoginAttemptService {
-  readonly limiter: ResetRateLimiter;
+  readonly limiter: SharedRateLimiter;
 
-  constructor(limiter?: ResetRateLimiter) {
-    this.limiter = limiter ?? new ResetRateLimiter();
+  constructor(limiter?: SharedRateLimiter) {
+    this.limiter = limiter ?? new SharedRateLimiter({ keyPrefix: 'login' });
   }
 
   async authenticate(params: {
@@ -61,14 +61,14 @@ export class LoginAttemptService {
 
     const safeIp = (params.clientIp || 'unknown').trim();
 
-    this.limiter.checkAndRecord({
+    await this.limiter.checkAndRecord({
       key: `login:ip:${safeIp}`,
       windowMs: LOGIN_WINDOW_MS,
       maxHits: LOGIN_MAX_IP_ATTEMPTS,
       message: 'Too many attempts. Please try again later.',
     });
 
-    this.limiter.assertNotLocked({
+    await this.limiter.assertNotLocked({
       key: `login:fail:${normalizedEmail}`,
       windowMs: LOGIN_WINDOW_MS,
       maxFailures: LOGIN_MAX_EMAIL_FAILURES,
@@ -81,7 +81,7 @@ export class LoginAttemptService {
       params.verifyPasswordFn(password, user!.passwordHash!);
 
     if (!user || !passwordMatches) {
-      const failure = this.limiter.recordFailure({
+      const failure = await this.limiter.recordFailure({
         key: `login:fail:${normalizedEmail}`,
         windowMs: LOGIN_WINDOW_MS,
         maxFailures: LOGIN_MAX_EMAIL_FAILURES,
@@ -110,7 +110,7 @@ export class LoginAttemptService {
       });
     }
 
-    this.limiter.clear(`login:fail:${normalizedEmail}`);
+    await this.limiter.clear(`login:fail:${normalizedEmail}`);
     return user;
   }
 }

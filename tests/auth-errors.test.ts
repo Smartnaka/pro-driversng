@@ -49,6 +49,7 @@ import {
   type ResetTokenRecord,
   type ResetUserRecord,
 } from '../src/server/password-reset.ts';
+import { InMemoryRateLimitStore } from '../src/server/rate-limit.ts';
 import type { MailTransport, ResetEmailPayload } from '../src/server/mailer.ts';
 
 class InMemoryResetRepository implements PasswordResetRepository {
@@ -75,8 +76,7 @@ class InMemoryResetRepository implements PasswordResetRepository {
     };
   }
 
-  async invalidateUnusedTokensForUser(userId: number): Promise<void> {
-    const now = new Date();
+  async invalidateUnusedTokensForUser(userId: number, now: Date = new Date()): Promise<void> {
     for (const token of this.tokens) {
       if (token.userId === userId && token.usedAt === null) {
         token.usedAt = now;
@@ -93,6 +93,7 @@ class InMemoryResetRepository implements PasswordResetRepository {
       id: this.nextTokenId++,
       userId: params.userId,
       tokenHash: params.tokenHash,
+      attemptCount: 0,
       expiresAt: params.expiresAt,
       usedAt: null,
       createdAt: new Date(),
@@ -111,22 +112,60 @@ class InMemoryResetRepository implements PasswordResetRepository {
     return matching[0] ? { ...matching[0] } : null;
   }
 
+  async recordFailedAttemptForUser(params: {
+    userId: number;
+    maxAttempts: number;
+    now?: Date;
+  }): Promise<{ attempts: number; invalidated: boolean }> {
+    const now = params.now ?? new Date();
+    let maxSeen = 0;
+    let invalidated = false;
+    for (const token of this.tokens) {
+      if (
+        token.userId === params.userId &&
+        token.usedAt === null &&
+        token.expiresAt.getTime() > now.getTime()
+      ) {
+        token.attemptCount = (token.attemptCount ?? 0) + 1;
+        if (token.attemptCount >= params.maxAttempts) {
+          token.usedAt = now;
+          invalidated = true;
+        }
+        if (token.attemptCount > maxSeen) maxSeen = token.attemptCount;
+      }
+    }
+    return { attempts: maxSeen, invalidated };
+  }
+
   async consumeTokenAndUpdatePassword(params: {
     userId: number;
     tokenId: number;
     passwordHash: string;
-  }): Promise<void> {
+    now?: Date;
+    maxAttempts?: number;
+  }): Promise<boolean> {
+    const now = params.now ?? new Date();
+    const maxAttempts = params.maxAttempts ?? 5;
+    const target = this.tokens.find(
+      (t) =>
+        t.id === params.tokenId &&
+        t.userId === params.userId &&
+        t.usedAt === null &&
+        t.expiresAt.getTime() > now.getTime() &&
+        (t.attemptCount ?? 0) < maxAttempts
+    );
+    if (!target) return false;
     for (const u of this.users.values()) {
       if (u.id === params.userId) {
         u.passwordHash = params.passwordHash;
       }
     }
-    const now = new Date();
     for (const t of this.tokens) {
       if (t.userId === params.userId || t.id === params.tokenId) {
         t.usedAt = now;
       }
     }
+    return true;
   }
 }
 
@@ -206,7 +245,9 @@ test('LoginAttemptService prevents enumeration, enforces 5-failure lockout, and 
     isActive: false,
   });
 
-  const service = new LoginAttemptService(new ResetRateLimiter());
+  const service = new LoginAttemptService(
+    new ResetRateLimiter({ store: new InMemoryRateLimitStore() })
+  );
   const findUserByEmail = async (email: string) =>
     usersByEmail.get(email) ?? null;
 
@@ -315,7 +356,7 @@ test('LoginAttemptService prevents enumeration, enforces 5-failure lockout, and 
   );
 
   // Fresh email succeeds and resets failure counter
-  const freshLimiter = new ResetRateLimiter();
+  const freshLimiter = new ResetRateLimiter({ store: new InMemoryRateLimitStore() });
   const freshService = new LoginAttemptService(freshLimiter);
   await assert.rejects(() =>
     freshService.authenticate({
@@ -346,7 +387,10 @@ test('PasswordResetService distinguishes RESET_TOKEN_EXPIRED vs INVALID_RESET_TO
   });
   const mailer = new MemoryMailTransport();
   let fakeNow = 1_700_000_000_000;
-  const limiter = new ResetRateLimiter({ nowFn: () => fakeNow });
+  const limiter = new ResetRateLimiter({
+    store: new InMemoryRateLimitStore(),
+    nowFn: () => fakeNow,
+  });
 
   const service = new PasswordResetService({
     repo,
@@ -611,7 +655,9 @@ test('AuthFormError and AuthFieldError render accessible error markup and empty 
 });
 
 test('HTTP integration: auth routes return standard { success: false, error: { code, message } } JSON & Retry-After', async () => {
-  const loginService = new LoginAttemptService(new ResetRateLimiter());
+  const loginService = new LoginAttemptService(
+    new ResetRateLimiter({ store: new InMemoryRateLimitStore() })
+  );
   const usersByEmail = new Map<string, LoginUserRecord>();
   usersByEmail.set('customer@prodrivers.ng', {
     id: 1,

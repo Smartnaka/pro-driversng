@@ -13,13 +13,14 @@ let sessionExpiredHandler: ((err: ApiError) => void) | null = null;
 const CREDENTIAL_AUTH_PATHS = [
   '/api/auth/login',
   '/api/auth/register',
+  '/api/auth/logout',
   '/api/auth/password-reset/request',
   '/api/auth/password-reset/confirm',
   '/api/auth/me/password',
   '/api/auth/me/deactivate',
 ];
 
-export function registerTokenGetter(fn: () => Promise<string | null>) {
+export function registerTokenGetter(fn: (() => Promise<string | null>) | null) {
   tokenGetter = fn;
 }
 
@@ -47,8 +48,7 @@ async function parseResponseBodySafe(res: Response): Promise<unknown> {
 function buildApiErrorFromResponse(
   path: string,
   status: number,
-  body: unknown,
-  hadAuthToken: boolean
+  body: unknown
 ): ApiError {
   const parsed = parseServerErrorResponse(status, body);
   const apiError = new ApiError({
@@ -61,7 +61,7 @@ function buildApiErrorFromResponse(
 
   const shouldNotifySessionExpired =
     apiError.code === AUTH_ERROR_CODES.SESSION_EXPIRED ||
-    (status === 401 && hadAuthToken && !isCredentialCheckPath(path));
+    (status === 401 && !isCredentialCheckPath(path));
 
   if (shouldNotifySessionExpired && sessionExpiredHandler) {
     sessionExpiredHandler(apiError);
@@ -78,13 +78,14 @@ export async function apiRequest<T>(
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'XMLHttpRequest');
+  }
 
-  let hadAuthToken = headers.has('Authorization');
-  if (tokenGetter && !hadAuthToken) {
+  if (tokenGetter && !headers.has('Authorization')) {
     const token = await tokenGetter();
     if (token) {
       headers.set('Authorization', `Bearer ${token}`);
-      hadAuthToken = true;
     }
   }
 
@@ -92,6 +93,7 @@ export async function apiRequest<T>(
   try {
     res = await fetch(path, {
       ...options,
+      credentials: options.credentials ?? 'include',
       headers,
     });
   } catch {
@@ -104,7 +106,7 @@ export async function apiRequest<T>(
 
   const body = await parseResponseBodySafe(res);
   if (!res.ok) {
-    throw buildApiErrorFromResponse(path, res.status, body, hadAuthToken);
+    throw buildApiErrorFromResponse(path, res.status, body);
   }
 
   if (body === null) {
@@ -122,18 +124,20 @@ export async function apiFetchBlob(
   path: string
 ): Promise<{ blob: Blob; contentType: string }> {
   const headers = new Headers();
-  let hadAuthToken = false;
+  headers.set('X-Requested-With', 'XMLHttpRequest');
   if (tokenGetter) {
     const token = await tokenGetter();
     if (token) {
       headers.set('Authorization', `Bearer ${token}`);
-      hadAuthToken = true;
     }
   }
 
   let res: Response;
   try {
-    res = await fetch(path, { headers });
+    res = await fetch(path, {
+      credentials: 'include',
+      headers,
+    });
   } catch {
     throw new ApiError({
       status: 0,
@@ -144,7 +148,7 @@ export async function apiFetchBlob(
 
   if (!res.ok) {
     const body = await parseResponseBodySafe(res);
-    throw buildApiErrorFromResponse(path, res.status, body, hadAuthToken);
+    throw buildApiErrorFromResponse(path, res.status, body);
   }
 
   const contentType = res.headers.get('content-type') || 'application/octet-stream';
