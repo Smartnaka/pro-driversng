@@ -188,6 +188,51 @@ export function assertValidBookingTransition(
   return toStatus;
 }
 
+export function assertDriverCanUpdateTripStatus(
+  booking: {
+    status: string;
+    driverDecision: string | null;
+    ownerDecision: string | null;
+    vehicleId: number | null;
+  },
+  nextStatusRaw: string
+): 'IN_PROGRESS' | 'COMPLETED' {
+  const nextStatus = String(nextStatusRaw || '').trim().toUpperCase();
+  if (nextStatus !== 'IN_PROGRESS' && nextStatus !== 'COMPLETED') {
+    throw new BookingTransitionError(
+      'Driver can transition trips to IN_PROGRESS or COMPLETED.',
+      'INVALID_TARGET_STATUS',
+      400
+    );
+  }
+
+  if (nextStatus === 'IN_PROGRESS') {
+    if (booking.status !== 'CONFIRMED' || booking.driverDecision !== 'ACCEPTED') {
+      throw new BookingTransitionError(
+        'Only confirmed bookings that you have accepted can be started.',
+        'INVALID_STATUS_TRANSITION',
+        409
+      );
+    }
+    if (booking.vehicleId !== null && booking.ownerDecision !== 'ACCEPTED') {
+      throw new BookingTransitionError(
+        'Vehicle owner must approve the rental before starting this trip.',
+        'OWNER_APPROVAL_REQUIRED',
+        409
+      );
+    }
+  } else if (booking.status !== 'IN_PROGRESS') {
+    throw new BookingTransitionError(
+      'Only trips currently in progress can be marked completed.',
+      'INVALID_STATUS_TRANSITION',
+      409
+    );
+  }
+
+  assertValidBookingTransition(booking.status, nextStatus);
+  return nextStatus;
+}
+
 export interface CreateBookingPayload {
   customerId: number;
   driverId?: number | null;
@@ -238,6 +283,81 @@ function parseOptionalPositiveId(
     );
   }
   return num;
+}
+
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) return isLeapYear(year) ? 29 : 28;
+  if ([4, 6, 9, 11].includes(month)) return 30;
+  return 31;
+}
+
+const STRICT_ISO_DATE_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|([+-])(\d{2}):?(\d{2})))?$/;
+
+export function parseStrictIsoDate(
+  rawInput: unknown,
+  label: string,
+  errorCode: string
+): Date {
+  const raw = typeof rawInput === 'string' ? rawInput.trim() : '';
+  if (!raw) {
+    throw new BookingValidationError(`${label} is required.`, errorCode);
+  }
+
+  const match = STRICT_ISO_DATE_RE.exec(raw);
+  if (!match) {
+    throw new BookingValidationError(
+      `${label} must be a valid ISO-8601 date or timestamp.`,
+      errorCode
+    );
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hasTime = match[4] !== undefined;
+  const hour = hasTime ? Number(match[4]) : 0;
+  const minute = hasTime ? Number(match[5]) : 0;
+  const second = match[6] !== undefined ? Number(match[6]) : 0;
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > daysInMonth(year, month) ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    throw new BookingValidationError(
+      `${label} contains an invalid calendar date or time.`,
+      errorCode
+    );
+  }
+
+  if (match[8] !== undefined && match[9] !== undefined) {
+    const tzHour = Number(match[8]);
+    const tzMin = Number(match[9]);
+    if (tzHour > 23 || tzMin > 59) {
+      throw new BookingValidationError(
+        `${label} contains an invalid timezone offset.`,
+        errorCode
+      );
+    }
+  }
+
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new BookingValidationError(`${label} is invalid.`, errorCode);
+  }
+  return parsed;
 }
 
 export function validateBookingDatesAndInput(
@@ -322,6 +442,32 @@ export function validateBookingDatesAndInput(
         'INCOMPATIBLE_RENTAL_OPTION'
       );
     }
+  } else if (rentalOption === 'CHAUFFEUR') {
+    if (!vehicleId) {
+      throw new BookingValidationError(
+        'Chauffeur car bookings require a selected vehicle.',
+        'MISSING_VEHICLE'
+      );
+    }
+  }
+
+  if (serviceType === 'CAR_RENTAL' && rentalOption === 'DRIVER_ONLY') {
+    throw new BookingValidationError(
+      'Car rental bookings require a selected vehicle.',
+      'INCOMPATIBLE_RENTAL_OPTION'
+    );
+  }
+  if (serviceType === 'DRIVER_HIRE' && rentalOption === 'SELF_DRIVE') {
+    throw new BookingValidationError(
+      'Driver hire bookings cannot use self-drive mode.',
+      'INCOMPATIBLE_RENTAL_OPTION'
+    );
+  }
+  if (serviceType === 'CHAUFFEUR_CAR' && rentalOption === 'SELF_DRIVE') {
+    throw new BookingValidationError(
+      'Chauffeur-driven car bookings cannot use self-drive mode.',
+      'INCOMPATIBLE_RENTAL_OPTION'
+    );
   }
 
   if (vehicleId && durationUnit === 'HOURLY') {
@@ -338,13 +484,11 @@ export function validateBookingDatesAndInput(
       'MISSING_START_DATE'
     );
   }
-  const startDate = new Date(rawStart);
-  if (Number.isNaN(startDate.getTime())) {
-    throw new BookingValidationError(
-      'Invalid booking start date.',
-      'INVALID_START_DATE'
-    );
-  }
+  const startDate = parseStrictIsoDate(
+    rawStart,
+    'Booking start date',
+    'INVALID_START_DATE'
+  );
 
   const minAllowedStartMs = now.getTime() - START_DATE_PAST_GRACE_MS;
   if (startDate.getTime() < minAllowedStartMs) {
@@ -368,23 +512,37 @@ export function validateBookingDatesAndInput(
     durationUnit as DurationUnit,
     durationCount
   );
-  if (Number.isNaN(endDate.getTime()) || endDate.getTime() <= startDate.getTime()) {
+  const maxAllowedEndMs =
+    now.getTime() + (MAX_BOOKING_LEAD_DAYS + 366) * 24 * 60 * 60 * 1000;
+  if (
+    Number.isNaN(endDate.getTime()) ||
+    endDate.getTime() <= startDate.getTime() ||
+    endDate.getTime() > maxAllowedEndMs
+  ) {
     throw new BookingValidationError(
-      'Booking end date must be after start date.',
+      'Booking end date must be after start date and within allowed scheduling bounds.',
       'INVALID_DATE_RANGE'
     );
   }
 
   const pickupLocation = String(payload.pickupLocation || '').trim();
-  if (pickupLocation.length < 2) {
+  if (pickupLocation.length < 2 || pickupLocation.length > 300) {
     throw new BookingValidationError(
-      'Pickup location is required.',
+      'Pickup location must be between 2 and 300 characters.',
       'INVALID_PICKUP_LOCATION'
     );
   }
 
+  const destination = payload.destination?.trim() || null;
+  if (destination && destination.length > 300) {
+    throw new BookingValidationError(
+      'Destination must be 300 characters or fewer.',
+      'INVALID_DESTINATION'
+    );
+  }
+
   const customerName = String(payload.customerName || '').trim();
-  if (customerName.length < 2) {
+  if (customerName.length < 2 || customerName.length > 120) {
     throw new BookingValidationError(
       'Customer name is required.',
       'INVALID_CUSTOMER_NAME'
@@ -392,7 +550,7 @@ export function validateBookingDatesAndInput(
   }
 
   const customerPhone = String(payload.customerPhone || '').trim();
-  if (customerPhone.length < 6) {
+  if (customerPhone.length < 6 || customerPhone.length > 40) {
     throw new BookingValidationError(
       'Valid customer phone number is required.',
       'INVALID_CUSTOMER_PHONE'
@@ -407,6 +565,14 @@ export function validateBookingDatesAndInput(
     );
   }
 
+  const notes = payload.notes?.trim() || null;
+  if (notes && notes.length > 2000) {
+    throw new BookingValidationError(
+      'Booking notes must be 2000 characters or fewer.',
+      'INVALID_NOTES'
+    );
+  }
+
   return {
     customerId: payload.customerId,
     driverId,
@@ -418,11 +584,11 @@ export function validateBookingDatesAndInput(
     startDate,
     endDate,
     pickupLocation,
-    destination: payload.destination?.trim() || null,
+    destination,
     customerName,
     customerPhone,
     customerEmail,
-    notes: payload.notes?.trim() || null,
+    notes,
   };
 }
 
@@ -440,14 +606,16 @@ export function validateAvailabilityBlockDates(
     );
   }
 
-  const startDate = new Date(startRaw);
-  const endDate = new Date(endRaw);
-  if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime())) {
-    throw new BookingValidationError(
-      'Valid start and end dates are required.',
-      'INVALID_AVAILABILITY_DATES'
-    );
-  }
+  const startDate = parseStrictIsoDate(
+    startRaw,
+    'Availability start date',
+    'INVALID_AVAILABILITY_DATES'
+  );
+  const endDate = parseStrictIsoDate(
+    endRaw,
+    'Availability end date',
+    'INVALID_AVAILABILITY_DATES'
+  );
 
   if (endDate.getTime() <= startDate.getTime()) {
     throw new BookingValidationError(
@@ -1055,4 +1223,133 @@ export async function createTransactionalBooking(
     'Unable to reserve booking slot due to concurrent updates. Please retry.',
     'CONCURRENCY_CONFLICT'
   );
+}
+
+export async function createAvailabilityBlockTransactional(params: {
+  targetType: 'DRIVER' | 'VEHICLE';
+  actorUserId: number;
+  vehicleId?: number;
+  startDateInput: unknown;
+  endDateInput: unknown;
+  reason?: unknown;
+  now?: Date;
+}) {
+  const { startDate: start, endDate: end } = validateAvailabilityBlockDates(
+    params.startDateInput,
+    params.endDateInput,
+    params.now ?? new Date()
+  );
+  const defaultReason =
+    params.targetType === 'DRIVER' ? 'Personal Unavailable' : 'Scheduled Maintenance';
+  const cleanedReason =
+    String(params.reason ?? defaultReason).trim().slice(0, 300) || defaultReason;
+
+  try {
+    return await db.transaction(async (tx) => {
+      let targetId: number;
+
+      if (params.targetType === 'DRIVER') {
+        const [profile] = await tx
+          .select()
+          .from(driverProfiles)
+          .where(eq(driverProfiles.userId, params.actorUserId))
+          .for('update')
+          .limit(1);
+
+        if (!profile) {
+          throw new BookingServiceError(
+            404,
+            'DRIVER_NOT_FOUND',
+            'Driver profile not found.'
+          );
+        }
+        targetId = profile.id;
+
+        const conflictingBookings = await tx
+          .select({ id: bookings.id })
+          .from(bookings)
+          .where(
+            and(
+              eq(bookings.driverId, targetId),
+              inArray(bookings.status, [...ACTIVE_BOOKING_STATUSES]),
+              lt(bookings.startDate, end),
+              gt(bookings.endDate, start)
+            )
+          )
+          .for('update')
+          .limit(1);
+
+        if (conflictingBookings.length > 0) {
+          throw new BookingConflictError(
+            'Cannot block dates that overlap an existing active booking.',
+            'BOOKING_CONFLICT'
+          );
+        }
+      } else {
+        const parsedVehicleId = Number(params.vehicleId);
+        if (!Number.isInteger(parsedVehicleId) || parsedVehicleId <= 0) {
+          throw new BookingValidationError(
+            'Valid vehicle ID is required.',
+            'INVALID_RESOURCE_ID'
+          );
+        }
+
+        const [owner] = await tx
+          .select()
+          .from(vehicleOwners)
+          .where(eq(vehicleOwners.userId, params.actorUserId))
+          .limit(1);
+
+        const [vehicle] = await tx
+          .select()
+          .from(vehicles)
+          .where(eq(vehicles.id, parsedVehicleId))
+          .for('update')
+          .limit(1);
+
+        if (!vehicle || !owner || vehicle.ownerId !== owner.id) {
+          throw new BookingServiceError(404, 'VEHICLE_NOT_FOUND', 'Vehicle not found.');
+        }
+        targetId = vehicle.id;
+
+        const conflictingBookings = await tx
+          .select({ id: bookings.id })
+          .from(bookings)
+          .where(
+            and(
+              eq(bookings.vehicleId, targetId),
+              inArray(bookings.status, [...ACTIVE_BOOKING_STATUSES]),
+              lt(bookings.startDate, end),
+              gt(bookings.endDate, start)
+            )
+          )
+          .for('update')
+          .limit(1);
+
+        if (conflictingBookings.length > 0) {
+          throw new BookingConflictError(
+            'Cannot block vehicle dates that overlap an existing active booking.',
+            'BOOKING_CONFLICT'
+          );
+        }
+      }
+
+      const [created] = await tx
+        .insert(availabilityBlocks)
+        .values({
+          targetType: params.targetType,
+          targetId,
+          startDate: start,
+          endDate: end,
+          reason: cleanedReason,
+        })
+        .returning();
+
+      return created;
+    });
+  } catch (err) {
+    const mapped = mapPostgresBookingError(err);
+    if (mapped) throw mapped;
+    throw err;
+  }
 }

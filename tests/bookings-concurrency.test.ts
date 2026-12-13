@@ -1,12 +1,28 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import dotenv from 'dotenv';
+import { eq, inArray, or, sql } from 'drizzle-orm';
+import { db } from '../src/db/index.ts';
 import {
+  availabilityBlocks,
+  bookings,
+  bookingStatusLogs,
+  driverProfiles,
+  notifications,
+  users,
+  vehicleOwners,
+  vehicles,
+} from '../src/db/schema.ts';
+import {
+  assertDriverCanUpdateTripStatus,
   assertValidBookingTransition,
   BookingConflictError,
   BookingTransitionError,
   BookingValidationError,
+  createAvailabilityBlockTransactional,
   createTransactionalBooking,
   isValidBookingTransition,
   mapPostgresBookingError,
@@ -21,6 +37,8 @@ import {
   type LockedVehicleRecord,
 } from '../src/server/bookings.ts';
 import type { PricingQuoteResult } from '../src/server/pricing.ts';
+
+dotenv.config({ quiet: true });
 
 class AsyncMutex {
   private locked = false;
@@ -699,13 +717,578 @@ test('PostgreSQL concurrency migration defines btree_gist and GiST exclusion con
     process.cwd(),
     'drizzle/0001_booking_concurrency_constraints.sql'
   );
-  const sql = fs.readFileSync(migrationPath, 'utf8');
+  const migrationSql = fs.readFileSync(migrationPath, 'utf8');
 
-  assert.match(sql, /CREATE EXTENSION IF NOT EXISTS btree_gist/i);
-  assert.match(sql, /excl_bookings_no_driver_overlap/);
-  assert.match(sql, /excl_bookings_no_vehicle_overlap/);
-  assert.match(sql, /EXCLUDE USING gist/i);
-  assert.match(sql, /tsrange\(start_date, end_date, '\[\)'\) WITH &&/i);
-  assert.match(sql, /chk_bookings_date_order/);
-  assert.match(sql, /chk_bookings_duration_bounds/);
+  assert.match(migrationSql, /CREATE EXTENSION IF NOT EXISTS btree_gist/i);
+  assert.match(migrationSql, /excl_bookings_no_driver_overlap/);
+  assert.match(migrationSql, /excl_bookings_no_vehicle_overlap/);
+  assert.match(migrationSql, /EXCLUDE USING gist/i);
+  assert.match(migrationSql, /tsrange\(start_date, end_date, '\[\)'\) WITH &&/i);
+  assert.match(migrationSql, /chk_bookings_date_order/);
+  assert.match(migrationSql, /chk_bookings_duration_bounds/);
+});
+
+test('strict calendar ISO date parser rejects rollover dates and invalid resource-option pairings', () => {
+  for (const bogusIso of [
+    '2026-02-30T10:00:00.000Z',
+    '2026-02-29T10:00:00.000Z', // 2026 is not a leap year
+    '2026-04-31T10:00:00.000Z',
+    '2026-13-01T10:00:00.000Z',
+    '2026-12-32T10:00:00.000Z',
+    '2026-12-16T25:00:00.000Z',
+  ]) {
+    assert.throws(
+      () =>
+        validateBookingDatesAndInput(
+          makePayload({ startDateIso: bogusIso }),
+          FIXED_NOW
+        ),
+      (err) => err instanceof BookingValidationError && err.code === 'INVALID_START_DATE'
+    );
+
+    assert.throws(
+      () => validateAvailabilityBlockDates(bogusIso, '2026-12-28T10:00:00.000Z', FIXED_NOW),
+      (err) =>
+        err instanceof BookingValidationError && err.code === 'INVALID_AVAILABILITY_DATES'
+    );
+  }
+
+  // Valid leap-day date in 2028 when current reference clock is 2027-06-01
+  const leapValidated = validateBookingDatesAndInput(
+    makePayload({ startDateIso: '2028-02-29T10:00:00.000Z' }),
+    new Date('2027-06-01T00:00:00.000Z')
+  );
+  assert.equal(leapValidated.startDate.toISOString(), '2028-02-29T10:00:00.000Z');
+
+  // CHAUFFEUR without vehicleId is rejected
+  assert.throws(
+    () =>
+      validateBookingDatesAndInput(
+        makePayload({
+          driverId: 1,
+          vehicleId: null,
+          serviceType: 'CHAUFFEUR_CAR',
+          rentalOption: 'CHAUFFEUR',
+          durationUnit: 'DAILY',
+          durationCount: 1,
+        }),
+        FIXED_NOW
+      ),
+    (err) => err instanceof BookingValidationError && err.code === 'MISSING_VEHICLE'
+  );
+
+  // Incompatible serviceType + rentalOption pairings are rejected
+  assert.throws(
+    () =>
+      validateBookingDatesAndInput(
+        makePayload({
+          driverId: 1,
+          vehicleId: null,
+          serviceType: 'CAR_RENTAL',
+          rentalOption: 'DRIVER_ONLY',
+          durationUnit: 'DAILY',
+          durationCount: 1,
+        }),
+        FIXED_NOW
+      ),
+    (err) =>
+      err instanceof BookingValidationError && err.code === 'INCOMPATIBLE_RENTAL_OPTION'
+  );
+
+  assert.throws(
+    () =>
+      validateBookingDatesAndInput(
+        makePayload({
+          driverId: null,
+          vehicleId: 2,
+          serviceType: 'DRIVER_HIRE',
+          rentalOption: 'SELF_DRIVE',
+          durationUnit: 'DAILY',
+          durationCount: 1,
+        }),
+        FIXED_NOW
+      ),
+    (err) =>
+      err instanceof BookingValidationError && err.code === 'INCOMPATIBLE_RENTAL_OPTION'
+  );
+});
+
+test('driver trip progression enforces driver acceptance, owner approval for vehicles, and valid state transitions', () => {
+  assert.throws(
+    () =>
+      assertDriverCanUpdateTripStatus(
+        {
+          status: 'AWAITING_PAYMENT',
+          driverDecision: 'ACCEPTED',
+          ownerDecision: null,
+          vehicleId: null,
+        },
+        'IN_PROGRESS'
+      ),
+    (err) => err instanceof BookingTransitionError && err.statusCode === 409
+  );
+
+  assert.throws(
+    () =>
+      assertDriverCanUpdateTripStatus(
+        {
+          status: 'CONFIRMED',
+          driverDecision: 'PENDING',
+          ownerDecision: null,
+          vehicleId: null,
+        },
+        'IN_PROGRESS'
+      ),
+    (err) => err instanceof BookingTransitionError && err.statusCode === 409
+  );
+
+  assert.throws(
+    () =>
+      assertDriverCanUpdateTripStatus(
+        {
+          status: 'CONFIRMED',
+          driverDecision: 'ACCEPTED',
+          ownerDecision: 'PENDING',
+          vehicleId: 42,
+        },
+        'IN_PROGRESS'
+      ),
+    (err) =>
+      err instanceof BookingTransitionError &&
+      err.code === 'OWNER_APPROVAL_REQUIRED' &&
+      err.statusCode === 409
+  );
+
+  assert.equal(
+    assertDriverCanUpdateTripStatus(
+      {
+        status: 'CONFIRMED',
+        driverDecision: 'ACCEPTED',
+        ownerDecision: 'ACCEPTED',
+        vehicleId: 42,
+      },
+      'IN_PROGRESS'
+    ),
+    'IN_PROGRESS'
+  );
+
+  assert.equal(
+    assertDriverCanUpdateTripStatus(
+      {
+        status: 'IN_PROGRESS',
+        driverDecision: 'ACCEPTED',
+        ownerDecision: null,
+        vehicleId: null,
+      },
+      'COMPLETED'
+    ),
+    'COMPLETED'
+  );
+});
+
+test('PostgreSQL live concurrency, row locks, GiST exclusion constraints, and availability block races', async (t) => {
+  if (!process.env.SQL_HOST || !process.env.SQL_DB_NAME) {
+    t.skip('Database environment variables are not configured.');
+    return;
+  }
+
+  // Verify live PostgreSQL catalog has btree_gist exclusion constraints and check constraints installed
+  const constraintRows = await db.execute(sql`
+    SELECT conname, contype
+    FROM pg_constraint
+    WHERE conrelid = 'public.bookings'::regclass
+  `);
+  const constraintMap = new Map<string, string>();
+  for (const row of constraintRows.rows as Array<{ conname: string; contype: string }>) {
+    constraintMap.set(row.conname, row.contype);
+  }
+  assert.equal(constraintMap.get('excl_bookings_no_driver_overlap'), 'x');
+  assert.equal(constraintMap.get('excl_bookings_no_vehicle_overlap'), 'x');
+  assert.equal(constraintMap.get('chk_bookings_date_order'), 'c');
+  assert.equal(constraintMap.get('chk_bookings_rental_option_resources'), 'c');
+  assert.equal(constraintMap.get('chk_bookings_amounts_valid'), 'c');
+
+  const suffix = `${Date.now()}_${crypto.randomInt(1000, 9999)}`;
+  const createdUserIds: number[] = [];
+  let driverProfileId: number | null = null;
+  let ownerRecordId: number | null = null;
+  let vehicleRecordId: number | null = null;
+
+  try {
+    const [customerUser] = await db
+      .insert(users)
+      .values({
+        uid: `uid_cust_${suffix}`,
+        email: `cust_conc_${suffix}@example.com`,
+        fullName: 'Concurrency Customer',
+        role: 'CUSTOMER',
+        isActive: true,
+      })
+      .returning();
+    createdUserIds.push(customerUser.id);
+
+    const [driverUser] = await db
+      .insert(users)
+      .values({
+        uid: `uid_drv_${suffix}`,
+        email: `drv_conc_${suffix}@example.com`,
+        fullName: 'Concurrency Driver',
+        role: 'DRIVER',
+        isActive: true,
+      })
+      .returning();
+    createdUserIds.push(driverUser.id);
+
+    const [ownerUser] = await db
+      .insert(users)
+      .values({
+        uid: `uid_own_${suffix}`,
+        email: `own_conc_${suffix}@example.com`,
+        fullName: 'Concurrency Owner',
+        role: 'VEHICLE_OWNER',
+        isActive: true,
+      })
+      .returning();
+    createdUserIds.push(ownerUser.id);
+
+    const [drv] = await db
+      .insert(driverProfiles)
+      .values({
+        userId: driverUser.id,
+        fullName: 'Concurrency Test Driver',
+        photoUrl: 'https://example.com/driver.jpg',
+        location: 'Victoria Island, Lagos',
+        serviceAreas: ['Victoria Island', 'Ikoyi', 'Lekki'],
+        yearsExperience: 6,
+        bio: 'Verified test driver for concurrency test.',
+        categories: ['CORPORATE'],
+        languages: ['English'],
+        hourlyRateNgn: 8000,
+        dailyRateNgn: 30000,
+        weeklyRateNgn: 180000,
+        monthlyRateNgn: 650000,
+        verificationStatus: 'VERIFIED',
+        availabilityStatus: 'AVAILABLE',
+      })
+      .returning();
+    driverProfileId = drv.id;
+
+    const [own] = await db
+      .insert(vehicleOwners)
+      .values({
+        userId: ownerUser.id,
+        companyName: 'Concurrency Fleet Ltd',
+        location: 'Lagos',
+        contactPhone: '+2348011112222',
+        verificationStatus: 'VERIFIED',
+      })
+      .returning();
+    ownerRecordId = own.id;
+
+    const [veh] = await db
+      .insert(vehicles)
+      .values({
+        ownerId: own.id,
+        make: 'Toyota',
+        model: 'Prado',
+        year: 2024,
+        category: 'SUV',
+        transmission: 'AUTOMATIC',
+        fuelType: 'PETROL',
+        seats: 7,
+        location: 'Lekki, Lagos',
+        plateNumber: `LAG-${crypto.randomInt(100, 999)}AA`,
+        description: 'Concurrency test SUV.',
+        features: ['AC', 'GPS'],
+        requirements: ['Valid License'],
+        dailyRateNgn: 90000,
+        weeklyRateNgn: 540000,
+        monthlyRateNgn: 2000000,
+        allowsSelfDrive: true,
+        allowsChauffeur: true,
+        approvalStatus: 'APPROVED',
+        availabilityStatus: 'AVAILABLE',
+        primaryImageUrl: 'https://example.com/prado.jpg',
+      })
+      .returning();
+    vehicleRecordId = veh.id;
+
+    // Use real future windows relative to now
+    const baseFutureMs = Date.now() + 14 * 24 * 60 * 60 * 1000;
+    const window1Start = new Date(baseFutureMs);
+    const window1Overlap = new Date(baseFutureMs + 60 * 60 * 1000);
+
+    // 1. Concurrent overlapping driver bookings race -> strictly 1 winner
+    const driverRaceResults = await Promise.allSettled(
+      [0, 1, 2, 3].map((idx) =>
+        createTransactionalBooking({
+          customerId: customerUser.id,
+          driverId: drv.id,
+          vehicleId: null,
+          serviceType: 'DRIVER_HIRE',
+          rentalOption: 'DRIVER_ONLY',
+          durationUnit: 'HOURLY',
+          durationCount: 3,
+          startDateIso: (idx % 2 === 0 ? window1Start : window1Overlap).toISOString(),
+          pickupLocation: 'Victoria Island, Lagos',
+          destination: 'Ikoyi, Lagos',
+          customerName: customerUser.fullName,
+          customerPhone: '+2348011112222',
+          customerEmail: customerUser.email,
+        })
+      )
+    );
+
+    const driverWinners = driverRaceResults.filter((r) => r.status === 'fulfilled');
+    const driverLosers = driverRaceResults.filter(
+      (r): r is PromiseRejectedResult => r.status === 'rejected'
+    );
+    assert.equal(driverWinners.length, 1);
+    assert.equal(driverLosers.length, 3);
+    for (const loser of driverLosers) {
+      assert.ok(loser.reason instanceof BookingConflictError);
+      assert.equal(loser.reason.statusCode, 409);
+      assert.equal(loser.reason.code, 'DRIVER_UNAVAILABLE');
+    }
+
+    // 2. Concurrent overlapping vehicle bookings race -> strictly 1 winner
+    const vehicleRaceStart = new Date(baseFutureMs + 5 * 24 * 60 * 60 * 1000);
+    const vehicleRaceResults = await Promise.allSettled(
+      [0, 1, 2, 3].map((idx) =>
+        createTransactionalBooking({
+          customerId: customerUser.id,
+          driverId: null,
+          vehicleId: veh.id,
+          serviceType: 'CAR_RENTAL',
+          rentalOption: 'SELF_DRIVE',
+          durationUnit: 'DAILY',
+          durationCount: 2,
+          startDateIso: new Date(
+            vehicleRaceStart.getTime() + idx * 60 * 60 * 1000
+          ).toISOString(),
+          pickupLocation: 'Lekki Phase 1, Lagos',
+          customerName: customerUser.fullName,
+          customerPhone: '+2348011112222',
+          customerEmail: customerUser.email,
+        })
+      )
+    );
+
+    const vehicleWinners = vehicleRaceResults.filter((r) => r.status === 'fulfilled');
+    const vehicleLosers = vehicleRaceResults.filter(
+      (r): r is PromiseRejectedResult => r.status === 'rejected'
+    );
+    assert.equal(vehicleWinners.length, 1);
+    assert.equal(vehicleLosers.length, 3);
+    for (const loser of vehicleLosers) {
+      assert.ok(loser.reason instanceof BookingConflictError);
+      assert.equal(loser.reason.statusCode, 409);
+      assert.equal(loser.reason.code, 'VEHICLE_UNAVAILABLE');
+    }
+
+    // 3. Adjacent back-to-back bookings concurrently succeed ([) range boundary)
+    const adjStart1 = new Date(baseFutureMs + 20 * 24 * 60 * 60 * 1000);
+    const adjStart2 = new Date(adjStart1.getTime() + 2 * 60 * 60 * 1000);
+    const [adj1, adj2] = await Promise.all([
+      createTransactionalBooking({
+        customerId: customerUser.id,
+        driverId: drv.id,
+        vehicleId: null,
+        serviceType: 'DRIVER_HIRE',
+        rentalOption: 'DRIVER_ONLY',
+        durationUnit: 'HOURLY',
+        durationCount: 2,
+        startDateIso: adjStart1.toISOString(),
+        pickupLocation: 'Ikeja, Lagos',
+        customerName: customerUser.fullName,
+        customerPhone: '+2348011112222',
+        customerEmail: customerUser.email,
+      }),
+      createTransactionalBooking({
+        customerId: customerUser.id,
+        driverId: drv.id,
+        vehicleId: null,
+        serviceType: 'DRIVER_HIRE',
+        rentalOption: 'DRIVER_ONLY',
+        durationUnit: 'HOURLY',
+        durationCount: 2,
+        startDateIso: adjStart2.toISOString(),
+        pickupLocation: 'Yaba, Lagos',
+        customerName: customerUser.fullName,
+        customerPhone: '+2348011112222',
+        customerEmail: customerUser.email,
+      }),
+    ]);
+    assert.equal(adj1.booking.endDate.getTime(), adj2.booking.startDate.getTime());
+
+    // 4. Direct DB inserts bypassing app locks still fail via PostgreSQL GiST exclusion & CHECK constraints
+    let rawDriverInsertErr: unknown = null;
+    try {
+      await db.insert(bookings).values({
+        bookingCode: `PD-RAW1-${crypto.randomInt(100, 999)}`,
+        customerId: customerUser.id,
+        driverId: drv.id,
+        vehicleId: null,
+        serviceType: 'DRIVER_HIRE',
+        rentalOption: 'DRIVER_ONLY',
+        durationUnit: 'HOURLY',
+        durationCount: 2,
+        startDate: window1Overlap,
+        endDate: new Date(window1Overlap.getTime() + 2 * 60 * 60 * 1000),
+        pickupLocation: 'Raw Bypass Test',
+        customerName: customerUser.fullName,
+        customerPhone: '+2348011112222',
+        customerEmail: customerUser.email,
+        subtotalNgn: 16000,
+        platformFeeNgn: 1600,
+        totalAmountNgn: 17600,
+        status: 'CONFIRMED',
+      });
+    } catch (err) {
+      rawDriverInsertErr = err;
+    }
+    const mappedDriver = mapPostgresBookingError(rawDriverInsertErr);
+    assert.ok(mappedDriver instanceof BookingConflictError);
+    assert.equal(mappedDriver.code, 'DRIVER_UNAVAILABLE');
+
+    let rawVehicleInsertErr: unknown = null;
+    try {
+      await db.insert(bookings).values({
+        bookingCode: `PD-RAW2-${crypto.randomInt(100, 999)}`,
+        customerId: customerUser.id,
+        driverId: null,
+        vehicleId: veh.id,
+        serviceType: 'CAR_RENTAL',
+        rentalOption: 'SELF_DRIVE',
+        durationUnit: 'DAILY',
+        durationCount: 1,
+        startDate: new Date(vehicleRaceStart.getTime() + 2 * 60 * 60 * 1000),
+        endDate: new Date(vehicleRaceStart.getTime() + 26 * 60 * 60 * 1000),
+        pickupLocation: 'Raw Vehicle Bypass Test',
+        customerName: customerUser.fullName,
+        customerPhone: '+2348011112222',
+        customerEmail: customerUser.email,
+        subtotalNgn: 90000,
+        platformFeeNgn: 9000,
+        totalAmountNgn: 99000,
+        status: 'AWAITING_PAYMENT',
+      });
+    } catch (err) {
+      rawVehicleInsertErr = err;
+    }
+    const mappedVehicle = mapPostgresBookingError(rawVehicleInsertErr);
+    assert.ok(mappedVehicle instanceof BookingConflictError);
+    assert.equal(mappedVehicle.code, 'VEHICLE_UNAVAILABLE');
+
+    // Reversed endDate <= startDate is rejected by DB CHECK constraint (23514)
+    let rawCheckErr: unknown = null;
+    try {
+      const badStart = new Date(baseFutureMs + 40 * 24 * 60 * 60 * 1000);
+      await db.insert(bookings).values({
+        bookingCode: `PD-RAW3-${crypto.randomInt(100, 999)}`,
+        customerId: customerUser.id,
+        driverId: drv.id,
+        vehicleId: null,
+        serviceType: 'DRIVER_HIRE',
+        rentalOption: 'DRIVER_ONLY',
+        durationUnit: 'HOURLY',
+        durationCount: 1,
+        startDate: badStart,
+        endDate: badStart,
+        pickupLocation: 'Invalid Date Order',
+        customerName: customerUser.fullName,
+        customerPhone: '+2348011112222',
+        customerEmail: customerUser.email,
+        subtotalNgn: 8000,
+        platformFeeNgn: 800,
+        totalAmountNgn: 8800,
+        status: 'AWAITING_PAYMENT',
+      });
+    } catch (err) {
+      rawCheckErr = err;
+    }
+    const mappedCheck = mapPostgresBookingError(rawCheckErr);
+    assert.ok(mappedCheck instanceof BookingValidationError);
+    assert.equal(mappedCheck.code, 'CHECK_VIOLATION');
+
+    // 5. Concurrent race between booking creation and availability block creation never creates both
+    const blockRaceStart = new Date(baseFutureMs + 30 * 24 * 60 * 60 * 1000);
+    const blockRaceEnd = new Date(blockRaceStart.getTime() + 4 * 60 * 60 * 1000);
+    const [bookRaceOutcome, blockRaceOutcome] = await Promise.allSettled([
+      createTransactionalBooking({
+        customerId: customerUser.id,
+        driverId: drv.id,
+        vehicleId: null,
+        serviceType: 'DRIVER_HIRE',
+        rentalOption: 'DRIVER_ONLY',
+        durationUnit: 'HOURLY',
+        durationCount: 2,
+        startDateIso: blockRaceStart.toISOString(),
+        pickupLocation: 'Ikoyi, Lagos',
+        customerName: customerUser.fullName,
+        customerPhone: '+2348011112222',
+        customerEmail: customerUser.email,
+      }),
+      createAvailabilityBlockTransactional({
+        targetType: 'DRIVER',
+        actorUserId: driverUser.id,
+        startDateInput: blockRaceStart.toISOString(),
+        endDateInput: blockRaceEnd.toISOString(),
+        reason: 'Concurrent Maintenance Block',
+      }),
+    ]);
+
+    const raceSuccessCount =
+      (bookRaceOutcome.status === 'fulfilled' ? 1 : 0) +
+      (blockRaceOutcome.status === 'fulfilled' ? 1 : 0);
+    assert.equal(
+      raceSuccessCount,
+      1,
+      'Concurrent booking and availability block in the same window must serialize to exactly one winner'
+    );
+  } finally {
+    if (driverProfileId || vehicleRecordId) {
+      const bookingConditions = [];
+      if (driverProfileId) bookingConditions.push(eq(bookings.driverId, driverProfileId));
+      if (vehicleRecordId) bookingConditions.push(eq(bookings.vehicleId, vehicleRecordId));
+      const createdBookings = await db
+        .select({ id: bookings.id })
+        .from(bookings)
+        .where(bookingConditions.length > 1 ? or(...bookingConditions) : bookingConditions[0]);
+
+      const bookingIds = createdBookings.map((b) => b.id);
+      if (bookingIds.length > 0) {
+        await db.delete(bookingStatusLogs).where(inArray(bookingStatusLogs.bookingId, bookingIds));
+        await db.delete(bookings).where(inArray(bookings.id, bookingIds));
+      }
+
+      if (driverProfileId) {
+        await db
+          .delete(availabilityBlocks)
+          .where(
+            sql`${availabilityBlocks.targetType} = 'DRIVER' AND ${availabilityBlocks.targetId} = ${driverProfileId}`
+          );
+      }
+      if (vehicleRecordId) {
+        await db
+          .delete(availabilityBlocks)
+          .where(
+            sql`${availabilityBlocks.targetType} = 'VEHICLE' AND ${availabilityBlocks.targetId} = ${vehicleRecordId}`
+          );
+      }
+    }
+    if (vehicleRecordId) {
+      await db.delete(vehicles).where(eq(vehicles.id, vehicleRecordId));
+    }
+    if (ownerRecordId) {
+      await db.delete(vehicleOwners).where(eq(vehicleOwners.id, ownerRecordId));
+    }
+    if (driverProfileId) {
+      await db.delete(driverProfiles).where(eq(driverProfiles.id, driverProfileId));
+    }
+    if (createdUserIds.length > 0) {
+      await db.delete(notifications).where(inArray(notifications.userId, createdUserIds));
+      await db.delete(users).where(inArray(users.id, createdUserIds));
+    }
+  }
 });

@@ -9,6 +9,7 @@
     "start": "NODE_ENV=production node server.ts",
     "seed:development": "tsx src/server/seed.ts --target=development",
     "seed:preview": "tsx src/server/seed.ts --target=preview",
+    "db:constraints": "tsx src/db/apply-constraints.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",

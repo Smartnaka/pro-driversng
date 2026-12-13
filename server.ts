@@ -11,12 +11,10 @@ import {
   count,
   desc,
   eq,
-  gt,
   gte,
   ilike,
   inArray,
   isNull,
-  lt,
   lte,
   or,
   sql,
@@ -63,18 +61,19 @@ import {
 } from './src/server/admin-bootstrap.ts';
 import {
   ACTIVE_BOOKING_STATUSES,
+  assertDriverCanUpdateTripStatus,
   assertValidBookingTransition,
   BookingConflictError,
   BookingServiceError,
   BookingValidationError,
   checkAvailabilityConflicts,
+  createAvailabilityBlockTransactional,
   createNotification,
   createTransactionalBooking,
   DISPUTE_STATUSES,
   isActiveBookingStatus,
   isValidBookingStatus,
   mapPostgresBookingError,
-  validateAvailabilityBlockDates,
 } from './src/server/bookings.ts';
 import {
   canAccessDriverDocument,
@@ -1496,7 +1495,7 @@ app.get('/api/drivers/:id', async (req, res) => {
       .where(
         and(
           eq(bookings.driverId, driver.id),
-          inArray(bookings.status, ['CONFIRMED', 'IN_PROGRESS', 'AWAITING_PAYMENT'])
+          inArray(bookings.status, [...ACTIVE_BOOKING_STATUSES])
         )
       );
 
@@ -1651,7 +1650,7 @@ app.get('/api/cars/:id', async (req, res) => {
       .where(
         and(
           eq(bookings.vehicleId, id),
-          inArray(bookings.status, ['CONFIRMED', 'IN_PROGRESS', 'AWAITING_PAYMENT'])
+          inArray(bookings.status, [...ACTIVE_BOOKING_STATUSES])
         )
       );
 
@@ -2766,60 +2765,12 @@ app.post(
   async (req: AuthRequest, res) => {
     try {
       const { startDate, endDate, reason = 'Personal Unavailable' } = req.body ?? {};
-      const { startDate: start, endDate: end } = validateAvailabilityBlockDates(
-        startDate,
-        endDate
-      );
-
-      const block = await db.transaction(async (tx) => {
-        const [profile] = await tx
-          .select()
-          .from(driverProfiles)
-          .where(eq(driverProfiles.userId, req.authUser!.id))
-          .for('update')
-          .limit(1);
-
-        if (!profile) {
-          throw new BookingServiceError(
-            404,
-            'DRIVER_NOT_FOUND',
-            'Driver profile not found.'
-          );
-        }
-
-        const conflictingBookings = await tx
-          .select({ id: bookings.id })
-          .from(bookings)
-          .where(
-            and(
-              eq(bookings.driverId, profile.id),
-              inArray(bookings.status, [...ACTIVE_BOOKING_STATUSES]),
-              lt(bookings.startDate, end),
-              gt(bookings.endDate, start)
-            )
-          )
-          .for('update')
-          .limit(1);
-
-        if (conflictingBookings.length > 0) {
-          throw new BookingConflictError(
-            'Cannot block dates that overlap an existing active booking.',
-            'BOOKING_CONFLICT'
-          );
-        }
-
-        const [created] = await tx
-          .insert(availabilityBlocks)
-          .values({
-            targetType: 'DRIVER',
-            targetId: profile.id,
-            startDate: start,
-            endDate: end,
-            reason: String(reason || 'Personal Unavailable').trim() || 'Personal Unavailable',
-          })
-          .returning();
-
-        return created;
+      const block = await createAvailabilityBlockTransactional({
+        targetType: 'DRIVER',
+        actorUserId: req.authUser!.id,
+        startDateInput: startDate,
+        endDateInput: endDate,
+        reason,
       });
 
       res.status(201).json({ block });
@@ -3124,40 +3075,23 @@ app.post(
           throw new BookingServiceError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
         }
 
-        if (
-          nextStatus === 'IN_PROGRESS' &&
-          (booking.status !== 'CONFIRMED' || booking.driverDecision !== 'ACCEPTED')
-        ) {
-          throw new BookingValidationError(
-            'Only confirmed bookings that you have accepted can be started.',
-            'INVALID_STATUS_TRANSITION'
-          );
-        }
-
-        if (nextStatus === 'COMPLETED' && booking.status !== 'IN_PROGRESS') {
-          throw new BookingValidationError(
-            'Only trips currently in progress can be marked completed.',
-            'INVALID_STATUS_TRANSITION'
-          );
-        }
-
-        assertValidBookingTransition(booking.status, nextStatus);
+        const validatedStatus = assertDriverCanUpdateTripStatus(booking, nextStatus);
 
         const rows = await tx
           .update(bookings)
-          .set({ status: nextStatus, updatedAt: new Date() })
+          .set({ status: validatedStatus, updatedAt: new Date() })
           .where(eq(bookings.id, booking.id))
           .returning();
 
         await tx.insert(bookingStatusLogs).values({
           bookingId: booking.id,
           fromStatus: booking.status,
-          toStatus: nextStatus,
+          toStatus: validatedStatus,
           changedByUserId: req.authUser!.id,
-          note: `Trip marked ${nextStatus} by driver.`,
+          note: `Trip marked ${validatedStatus} by driver.`,
         });
 
-        if (nextStatus === 'COMPLETED') {
+        if (validatedStatus === 'COMPLETED') {
           await tx
             .update(driverProfiles)
             .set({ totalTrips: sql`${driverProfiles.totalTrips} + 1` })
@@ -3820,67 +3754,13 @@ app.post(
     try {
       const { vehicleId, startDate, endDate, reason = 'Scheduled Maintenance' } =
         req.body ?? {};
-      const parsedVehicleId = Number(vehicleId);
-      if (!Number.isInteger(parsedVehicleId) || parsedVehicleId <= 0) {
-        return res.status(400).json({ error: 'Valid vehicle ID is required.' });
-      }
-
-      const { startDate: start, endDate: end } = validateAvailabilityBlockDates(
-        startDate,
-        endDate
-      );
-
-      const block = await db.transaction(async (tx) => {
-        const [owner] = await tx
-          .select()
-          .from(vehicleOwners)
-          .where(eq(vehicleOwners.userId, req.authUser!.id))
-          .limit(1);
-
-        const [vehicle] = await tx
-          .select()
-          .from(vehicles)
-          .where(eq(vehicles.id, parsedVehicleId))
-          .for('update')
-          .limit(1);
-
-        if (!vehicle || !owner || vehicle.ownerId !== owner.id) {
-          throw new BookingServiceError(404, 'VEHICLE_NOT_FOUND', 'Vehicle not found.');
-        }
-
-        const conflictingBookings = await tx
-          .select({ id: bookings.id })
-          .from(bookings)
-          .where(
-            and(
-              eq(bookings.vehicleId, vehicle.id),
-              inArray(bookings.status, [...ACTIVE_BOOKING_STATUSES]),
-              lt(bookings.startDate, end),
-              gt(bookings.endDate, start)
-            )
-          )
-          .for('update')
-          .limit(1);
-
-        if (conflictingBookings.length > 0) {
-          throw new BookingConflictError(
-            'Cannot block vehicle dates that overlap an existing active booking.',
-            'BOOKING_CONFLICT'
-          );
-        }
-
-        const [created] = await tx
-          .insert(availabilityBlocks)
-          .values({
-            targetType: 'VEHICLE',
-            targetId: vehicle.id,
-            startDate: start,
-            endDate: end,
-            reason: String(reason || 'Scheduled Maintenance').trim() || 'Scheduled Maintenance',
-          })
-          .returning();
-
-        return created;
+      const block = await createAvailabilityBlockTransactional({
+        targetType: 'VEHICLE',
+        actorUserId: req.authUser!.id,
+        vehicleId: Number(vehicleId),
+        startDateInput: startDate,
+        endDateInput: endDate,
+        reason,
       });
 
       res.status(201).json({ block });
@@ -4530,6 +4410,25 @@ app.patch(
       }
 
       const [updated] = await db.transaction(async (tx) => {
+        if (isActiveBookingStatus(nextStatus) && !isActiveBookingStatus(existing.status)) {
+          if (existing.driverId) {
+            await tx
+              .select({ id: driverProfiles.id })
+              .from(driverProfiles)
+              .where(eq(driverProfiles.id, existing.driverId))
+              .for('update')
+              .limit(1);
+          }
+          if (existing.vehicleId) {
+            await tx
+              .select({ id: vehicles.id })
+              .from(vehicles)
+              .where(eq(vehicles.id, existing.vehicleId))
+              .for('update')
+              .limit(1);
+          }
+        }
+
         const [locked] = await tx
           .select()
           .from(bookings)
@@ -4808,16 +4707,37 @@ app.patch(
 
 let frontendMiddlewareConfigured = false;
 
+export function isVercelRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  const flag = env.VERCEL?.trim().toLowerCase();
+  return flag === '1' || flag === 'true';
+}
+
+export function initServerlessApp(
+  env: NodeJS.ProcessEnv = process.env
+): express.Express {
+  validateProductionAuthConfig(env);
+  return app;
+}
+
+if (isProductionRuntime() || isVercelRuntime()) {
+  validateProductionAuthConfig();
+}
+
 export async function startServer(options?: {
   port?: number;
   host?: string;
 }): Promise<http.Server> {
+  if (isVercelRuntime()) {
+    throw new Error(
+      'startServer() must not be called in a Vercel serverless runtime.'
+    );
+  }
   validateProductionAuthConfig();
   const httpServer = http.createServer(app);
 
   if (!frontendMiddlewareConfigured) {
     frontendMiddlewareConfigured = true;
-    if (!isProductionRuntime()) {
+    if (!isProductionRuntime() && !isVercelRuntime()) {
       const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
         server: {
@@ -4869,7 +4789,7 @@ const isDirectExecution = (() => {
   }
 })();
 
-if (isDirectExecution) {
+if (isDirectExecution && !isVercelRuntime()) {
   startServer().catch((err) => {
     console.error('Server startup failed:', err);
     process.exit(1);

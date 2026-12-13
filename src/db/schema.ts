@@ -336,6 +336,38 @@ export const bookings = pgTable(
       'chk_bookings_status_valid',
       sql`${table.status} IN ('PENDING', 'AWAITING_PAYMENT', 'CONFIRMED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'REFUNDED')`
     ),
+    check(
+      'chk_bookings_service_type_valid',
+      sql`${table.serviceType} IN ('DRIVER_HIRE', 'CAR_RENTAL', 'CHAUFFEUR_CAR', 'AIRPORT_TRANSFER', 'CORPORATE', 'INTERCITY', 'EVENT')`
+    ),
+    check(
+      'chk_bookings_rental_option_valid',
+      sql`${table.rentalOption} IN ('SELF_DRIVE', 'CHAUFFEUR', 'DRIVER_ONLY')`
+    ),
+    check(
+      'chk_bookings_duration_unit_valid',
+      sql`${table.durationUnit} IN ('HOURLY', 'DAILY', 'WEEKLY', 'MONTHLY')`
+    ),
+    check(
+      'chk_bookings_rental_option_resources',
+      sql`(${table.rentalOption} = 'DRIVER_ONLY' AND ${table.driverId} IS NOT NULL AND ${table.vehicleId} IS NULL) OR (${table.rentalOption} = 'SELF_DRIVE' AND ${table.vehicleId} IS NOT NULL AND ${table.driverId} IS NULL) OR (${table.rentalOption} = 'CHAUFFEUR' AND ${table.vehicleId} IS NOT NULL)`
+    ),
+    check(
+      'chk_bookings_amounts_valid',
+      sql`${table.subtotalNgn} >= 0 AND ${table.platformFeeNgn} >= 0 AND ${table.totalAmountNgn} = ${table.subtotalNgn} + ${table.platformFeeNgn}`
+    ),
+    check(
+      'chk_bookings_driver_decision_valid',
+      sql`${table.driverDecision} IS NULL OR ${table.driverDecision} IN ('PENDING', 'ACCEPTED', 'REJECTED')`
+    ),
+    check(
+      'chk_bookings_owner_decision_valid',
+      sql`${table.ownerDecision} IS NULL OR ${table.ownerDecision} IN ('PENDING', 'ACCEPTED', 'REJECTED')`
+    ),
+    check(
+      'chk_bookings_dispute_status_valid',
+      sql`${table.disputeStatus} IS NULL OR ${table.disputeStatus} IN ('NONE', 'OPEN', 'RESOLVED')`
+    ),
   ]
 );
 
