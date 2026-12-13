@@ -19,7 +19,7 @@ import {
   or,
   sql,
 } from 'drizzle-orm';
-import { db } from './src/db/index.ts';
+import { closePool, db } from './src/db/index.ts';
 import {
   availabilityBlocks,
   bookings,
@@ -162,7 +162,7 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 app.set('trust proxy', 1);
-const PORT = Number(process.env.PORT || 3000);
+const DEFAULT_PORT = 3000;
 
 // Capture rawBody for Paystack HMAC-SHA512 webhook signature verification
 app.use(
@@ -4712,6 +4712,116 @@ export function isVercelRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
   return flag === '1' || flag === 'true';
 }
 
+export function isRenderRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  const flag = env.RENDER?.trim().toLowerCase();
+  return flag === '1' || flag === 'true' || Boolean(env.RENDER_SERVICE_ID?.trim());
+}
+
+export function resolveListenPort(
+  explicitPort?: number,
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  if (
+    typeof explicitPort === 'number' &&
+    Number.isInteger(explicitPort) &&
+    explicitPort >= 0
+  ) {
+    return explicitPort;
+  }
+  const rawPort = env.PORT?.trim();
+  if (rawPort) {
+    const parsed = Number(rawPort);
+    if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+      return parsed;
+    }
+  }
+  return DEFAULT_PORT;
+}
+
+export interface GracefulShutdownOptions {
+  closePoolFn?: () => Promise<void>;
+  exitFn?: (code: number) => void;
+  timeoutMs?: number;
+}
+
+export function attachGracefulShutdown(
+  httpServer: http.Server,
+  options?: GracefulShutdownOptions
+): {
+  shutdown: (signal: NodeJS.Signals) => Promise<void>;
+  detach: () => void;
+} {
+  const closePoolFn = options?.closePoolFn ?? closePool;
+  const exitFn = options?.exitFn ?? ((code: number) => process.exit(code));
+  const timeoutMs = options?.timeoutMs ?? 10000;
+
+  let shuttingDown = false;
+
+  const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    console.log(`Received ${signal}. Shutting down HTTP server and PostgreSQL pool...`);
+
+    const forceTimer = setTimeout(() => {
+      console.error('Graceful shutdown timed out; forcing exit.');
+      exitFn(1);
+    }, timeoutMs);
+    forceTimer.unref();
+
+    let exitCode = 0;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        if (!httpServer.listening) {
+          resolve();
+          return;
+        }
+        httpServer.close((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+        if (typeof httpServer.closeIdleConnections === 'function') {
+          httpServer.closeIdleConnections();
+        }
+      });
+    } catch (err) {
+      exitCode = 1;
+      console.error('Error closing HTTP server during shutdown:', err);
+    }
+
+    try {
+      await closePoolFn();
+    } catch (err) {
+      exitCode = 1;
+      console.error('Error closing PostgreSQL pool during shutdown:', err);
+    } finally {
+      clearTimeout(forceTimer);
+    }
+
+    exitFn(exitCode);
+  };
+
+  const onSigTerm = () => {
+    void shutdown('SIGTERM');
+  };
+  const onSigInt = () => {
+    void shutdown('SIGINT');
+  };
+
+  process.once('SIGTERM', onSigTerm);
+  process.once('SIGINT', onSigInt);
+
+  const detach = () => {
+    process.off('SIGTERM', onSigTerm);
+    process.off('SIGINT', onSigInt);
+  };
+
+  httpServer.once('close', detach);
+
+  return { shutdown, detach };
+}
+
 export function initServerlessApp(
   env: NodeJS.ProcessEnv = process.env
 ): express.Express {
@@ -4727,7 +4837,7 @@ export async function startServer(options?: {
   port?: number;
   host?: string;
 }): Promise<http.Server> {
-  if (isVercelRuntime()) {
+  if (isVercelRuntime() && !isRenderRuntime()) {
     throw new Error(
       'startServer() must not be called in a Vercel serverless runtime.'
     );
@@ -4750,19 +4860,23 @@ export async function startServer(options?: {
     } else {
       const distDir = path.resolve(__dirname, 'dist');
       app.use(express.static(distDir));
-      app.get('*', (_req, res) => {
+      app.get('*', (req, res) => {
+        if (req.path === '/api' || req.path.startsWith('/api/')) {
+          return res.status(404).json({ error: 'API route not found.' });
+        }
         const indexHtml = path.join(distDir, 'index.html');
         if (fs.existsSync(indexHtml)) {
-          res.sendFile(indexHtml);
-        } else {
-          res.status(404).send('Production build not found.');
+          return res.sendFile(indexHtml);
         }
+        return res.status(404).send('Production build not found.');
       });
     }
   }
 
-  const listenPort = options?.port ?? PORT;
+  const listenPort = resolveListenPort(options?.port);
   const listenHost = options?.host ?? '0.0.0.0';
+
+  attachGracefulShutdown(httpServer);
 
   await new Promise<void>((resolve) => {
     httpServer.listen(listenPort, listenHost, () => {

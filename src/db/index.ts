@@ -24,6 +24,15 @@ export const createPool = () => {
   return global._postgresPool;
 };
 
-const pool = createPool();
+export const pool = createPool();
+
+export const closePool = async (): Promise<void> => {
+  const activePool = global._postgresPool;
+  if (!activePool) {
+    return;
+  }
+  global._postgresPool = undefined;
+  await activePool.end();
+};
 
 export const db = drizzle(pool, { schema });
