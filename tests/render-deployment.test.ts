@@ -5,7 +5,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import test from 'node:test';
-import { closePool, pool } from '../src/db/index.ts';
+import { closePool, isTransientIdlePoolError, pool } from '../src/db/index.ts';
 import {
   attachGracefulShutdown,
   isRenderRuntime,
@@ -185,3 +185,20 @@ test('6. Production child process via tsx server.ts listens on PORT, serves /api
     }
   }
 });
+
+test('7. isTransientIdlePoolError classifies idle socket drops cleanly without masking non-transient errors', () => {
+  assert.equal(
+    isTransientIdlePoolError(new Error('Connection terminated unexpectedly')),
+    true
+  );
+  assert.equal(
+    isTransientIdlePoolError(Object.assign(new Error('reset'), { code: 'ECONNRESET' })),
+    true
+  );
+  assert.equal(
+    isTransientIdlePoolError(Object.assign(new Error('admin'), { code: '57P01' })),
+    true
+  );
+  assert.equal(isTransientIdlePoolError(new Error('password authentication failed')), false);
+});
+
