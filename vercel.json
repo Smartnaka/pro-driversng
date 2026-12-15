@@ -4,15 +4,7 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
-      "source": "/api",
-      "destination": "/api/index"
-    },
-    {
-      "source": "/api/(.*)",
-      "destination": "/api/index"
-    },
-    {
-      "source": "/((?!api/|assets/|src/assets/).*)",
+      "source": "/((?!assets/|src/assets/).*)",
       "destination": "/index.html"
     }
   ]

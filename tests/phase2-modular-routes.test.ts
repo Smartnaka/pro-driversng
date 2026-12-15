@@ -60,10 +60,14 @@ test('1. Extracted Phase 2 routes are registered once and removed from legacy-ap
     );
   }
 
+  const adminServiceSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/server/services/admin.service.ts'),
+    'utf8'
+  );
   assert.equal(
-    legacySource.includes("from '../services/payment.service.ts'"),
+    adminServiceSource.includes("from './payment.service.ts'"),
     true,
-    'legacy-api.ts should reuse shared paymentLifecycle singleton from payment.service.ts'
+    'admin.service.ts should reuse shared paymentLifecycle singleton from payment.service.ts'
   );
 
   const discovered = collectExpressRoutes(app).map(

@@ -8,7 +8,7 @@ import test from 'node:test';
 import serverlessApp from '../api/index.ts';
 import { app, initServerlessApp, isVercelRuntime, startServer } from '../server.ts';
 
-test('1. vercel.json configures Vite build output, /api/* rewrites, and React SPA fallback', () => {
+test('1. vercel.json configures Vite build output, SPA fallback, and removes conflicting /api serverless rewrites', () => {
   const vercelPath = path.resolve(process.cwd(), 'vercel.json');
   assert.equal(fs.existsSync(vercelPath), true);
 
@@ -26,10 +26,21 @@ test('1. vercel.json configures Vite build output, /api/* rewrites, and React SP
   const apiWildcardRule = config.rewrites.find((r) => r.source === '/api/(.*)');
   const spaFallbackRule = config.rewrites.find((r) => r.destination === '/index.html');
 
-  assert.deepEqual(apiRootRule, { source: '/api', destination: '/api/index' });
-  assert.deepEqual(apiWildcardRule, { source: '/api/(.*)', destination: '/api/index' });
+  assert.equal(apiRootRule, undefined);
+  assert.equal(apiWildcardRule, undefined);
+  assert.equal(
+    config.rewrites.some((r) => r.destination.includes('/api/index')),
+    false
+  );
   assert.ok(spaFallbackRule);
-  assert.ok(spaFallbackRule.source.includes('?!api/'));
+
+  const vercelIgnore = fs.readFileSync(
+    path.resolve(process.cwd(), '.vercelignore'),
+    'utf8'
+  );
+  assert.equal(vercelIgnore.includes('api/'), true);
+  assert.equal(vercelIgnore.includes('server.ts'), true);
+  assert.equal(vercelIgnore.includes('src/server/'), true);
 });
 
 test('2. api/index.ts exports the exact Express app instance from server.ts without creating a second app', () => {

@@ -5,12 +5,14 @@ import {
   isVercelRuntime,
   validateProductionAuthConfig,
 } from './config/runtime.ts';
+import { createCorsMiddleware } from './middleware/cors.middleware.ts';
 import { malformedJsonErrorMiddleware } from './middleware/error.middleware.ts';
 import { registerApiRoutes } from './routes/index.ts';
 
 export function createApp(): express.Express {
   const instance = express();
   instance.set('trust proxy', 1);
+  instance.use(createCorsMiddleware());
 
   // Capture rawBody for Paystack HMAC-SHA512 webhook signature verification
   instance.use(

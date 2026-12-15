@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import { and, eq, isNull, lt, ne } from 'drizzle-orm';
 import { db as defaultDb } from '../db/index.ts';
 import { users, userSessions } from '../db/schema.ts';
+import { getAllowedCorsOrigins } from './config/env.ts';
 
 export const SESSION_COOKIE_NAME = 'prodrivers_session';
 export const SESSION_ABSOLUTE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
@@ -346,12 +347,16 @@ function extractHostFromHeader(headerValue: string | string[] | undefined): stri
 
 /**
  * CSRF protection for HTTP-only cookie authenticated state-changing requests.
- * Verifies same-host Origin (or Referer when Origin absent) or custom X-Requested-With header.
+ * Verifies same-host or explicitly allowlisted frontend Origin (or Referer when Origin absent)
+ * or custom X-Requested-With header.
  */
-export function verifyCookieCsrfProtection(req: {
-  method: string;
-  headers: Record<string, string | string[] | undefined>;
-}): boolean {
+export function verifyCookieCsrfProtection(
+  req: {
+    method: string;
+    headers: Record<string, string | string[] | undefined>;
+  },
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
   const method = req.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
     return true;
@@ -360,17 +365,24 @@ export function verifyCookieCsrfProtection(req: {
   const expectedHost =
     extractHostFromHeader(req.headers['x-forwarded-host']) ||
     extractHostFromHeader(req.headers.host);
+  const allowedOrigins = getAllowedCorsOrigins(env);
 
   const originHeader = Array.isArray(req.headers.origin)
     ? req.headers.origin[0]
     : req.headers.origin;
   if (typeof originHeader === 'string' && originHeader.trim()) {
     const trimmed = originHeader.trim();
-    if (trimmed.toLowerCase() === 'null' || !expectedHost) {
+    if (trimmed.toLowerCase() === 'null') {
       return false;
     }
     try {
       const originUrl = new URL(trimmed);
+      if (allowedOrigins.has(originUrl.origin.toLowerCase())) {
+        return true;
+      }
+      if (!expectedHost) {
+        return false;
+      }
       return originUrl.host.toLowerCase() === expectedHost;
     } catch {
       return false;
@@ -380,10 +392,13 @@ export function verifyCookieCsrfProtection(req: {
   const refererHeader = Array.isArray(req.headers.referer)
     ? req.headers.referer[0]
     : req.headers.referer;
-  if (typeof refererHeader === 'string' && refererHeader.trim() && expectedHost) {
+  if (typeof refererHeader === 'string' && refererHeader.trim()) {
     try {
       const refererUrl = new URL(refererHeader.trim());
-      if (refererUrl.host.toLowerCase() === expectedHost) {
+      if (allowedOrigins.has(refererUrl.origin.toLowerCase())) {
+        return true;
+      }
+      if (expectedHost && refererUrl.host.toLowerCase() === expectedHost) {
         return true;
       }
       return false;

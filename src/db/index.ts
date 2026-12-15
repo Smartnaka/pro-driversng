@@ -38,13 +38,23 @@ export function isTransientIdlePoolError(err: unknown): boolean {
 function buildPoolConfig(): PoolConfig {
   const isVercelServerless =
     process.env.VERCEL === '1' || process.env.VERCEL === 'true';
+  const databaseUrl = process.env.DATABASE_URL?.trim();
   const sslMode = process.env.PG_SSL?.trim().toLowerCase();
-  const ssl =
-    sslMode === 'no-verify'
-      ? { rejectUnauthorized: false }
-      : sslMode === 'true' || sslMode === 'require'
-        ? { rejectUnauthorized: process.env.PG_SSL_REJECT_UNAUTHORIZED !== 'false' }
-        : undefined;
+  const rejectUnauthorized = process.env.PG_SSL_REJECT_UNAUTHORIZED !== 'false';
+
+  let ssl: PoolConfig['ssl'];
+  if (sslMode === 'false' || sslMode === 'disable') {
+    ssl = undefined;
+  } else if (sslMode === 'no-verify') {
+    ssl = { rejectUnauthorized: false };
+  } else if (sslMode === 'true' || sslMode === 'require') {
+    ssl = { rejectUnauthorized };
+  } else if (
+    databaseUrl &&
+    (/\.render\.com\b/i.test(databaseUrl) || /sslmode=require/i.test(databaseUrl))
+  ) {
+    ssl = { rejectUnauthorized: false };
+  }
 
   const baseConfig: PoolConfig = {
     max: isVercelServerless ? 3 : 10,
@@ -55,7 +65,6 @@ function buildPoolConfig(): PoolConfig {
     ...(ssl ? { ssl } : {}),
   };
 
-  const databaseUrl = process.env.DATABASE_URL?.trim();
   if (databaseUrl) {
     return {
       ...baseConfig,

@@ -1,9 +1,18 @@
 import type { Request } from 'express';
-import { getAppUrl } from '../config/env.ts';
+import { getFrontendUrl } from '../config/env.ts';
+import { isOriginAllowedForCors } from '../middleware/cors.middleware.ts';
 
 export function parseInitializePaymentRequest(req: Request) {
   const bookingId = Number(req.body?.bookingId);
-  const appUrl = getAppUrl() || `${req.protocol}://${req.get('host')}`;
+  const rawOrigin = Array.isArray(req.headers.origin)
+    ? req.headers.origin[0]
+    : req.headers.origin;
+  const trustedOrigin =
+    rawOrigin && isOriginAllowedForCors(rawOrigin, req.headers)
+      ? new URL(rawOrigin.trim()).origin
+      : undefined;
+  const appUrl =
+    getFrontendUrl() || trustedOrigin || `${req.protocol}://${req.get('host')}`;
   return { bookingId, appUrl };
 }
 

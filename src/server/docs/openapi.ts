@@ -1,5 +1,5 @@
 import type { Express } from 'express';
-import { getAppUrl } from '../config/env.ts';
+import { getBackendUrl } from '../config/env.ts';
 import { SESSION_COOKIE_NAME } from '../sessions.ts';
 import {
   OPENAPI_COMPONENTS_SCHEMAS,
@@ -233,11 +233,11 @@ export function generateOpenApiSpec(
     paths[route.openApiPath][route.method] = operation;
   }
 
-  const configuredServerUrl = options?.serverUrl || getAppUrl();
+  const configuredServerUrl = options?.serverUrl || getBackendUrl();
   const servers = configuredServerUrl
     ? [
         { url: '/', description: 'Current host (relative)' },
-        { url: configuredServerUrl, description: 'Configured APP_URL server' },
+        { url: configuredServerUrl, description: 'Configured backend API server' },
       ]
     : [{ url: '/', description: 'Current API host' }];
 

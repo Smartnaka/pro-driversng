@@ -20,6 +20,41 @@ const CREDENTIAL_AUTH_PATHS = [
   '/api/auth/me/deactivate',
 ];
 
+export function normalizeApiBaseUrl(rawUrl?: string | null): string {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function getApiBaseUrl(): string {
+  const configured =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? import.meta.env.VITE_API_BASE_URL
+      : undefined;
+  return normalizeApiBaseUrl(configured);
+}
+
+export function resolveApiUrl(
+  path: string,
+  baseUrl: string = getApiBaseUrl()
+): string {
+  const trimmed = path.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  const normalizedPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  const cleanBase = normalizeApiBaseUrl(baseUrl);
+  return cleanBase ? `${cleanBase}${normalizedPath}` : normalizedPath;
+}
+
 export function registerTokenGetter(fn: (() => Promise<string | null>) | null) {
   tokenGetter = fn;
 }
@@ -31,7 +66,14 @@ export function registerSessionExpiredHandler(
 }
 
 function isCredentialCheckPath(path: string): boolean {
-  const cleanPath = path.split('?')[0];
+  let cleanPath = path.split('?')[0];
+  if (/^https?:\/\//i.test(cleanPath)) {
+    try {
+      cleanPath = new URL(cleanPath).pathname;
+    } catch {
+      // Keep original path
+    }
+  }
   return CREDENTIAL_AUTH_PATHS.some((p) => cleanPath === p);
 }
 
@@ -89,9 +131,10 @@ export async function apiRequest<T>(
     }
   }
 
+  const targetUrl = resolveApiUrl(path);
   let res: Response;
   try {
-    res = await fetch(path, {
+    res = await fetch(targetUrl, {
       ...options,
       credentials: options.credentials ?? 'include',
       headers,
@@ -132,9 +175,10 @@ export async function apiFetchBlob(
     }
   }
 
+  const targetUrl = resolveApiUrl(path);
   let res: Response;
   try {
-    res = await fetch(path, {
+    res = await fetch(targetUrl, {
       credentials: 'include',
       headers,
     });
@@ -151,7 +195,8 @@ export async function apiFetchBlob(
     throw buildApiErrorFromResponse(path, res.status, body);
   }
 
-  const contentType = res.headers.get('content-type') || 'application/octet-stream';
+  const contentType =
+    res.headers.get('content-type') || 'application/octet-stream';
   const blob = await res.blob();
   return { blob, contentType };
 }

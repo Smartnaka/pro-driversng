@@ -94,10 +94,14 @@ test('1. Extracted Phase 3 Auth and Bookings routes are removed from legacy-api.
     );
   }
 
+  const adminServiceSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/server/services/admin.service.ts'),
+    'utf8'
+  );
   assert.equal(
-    legacySource.includes("from '../services/auth.service.ts'"),
+    adminServiceSource.includes("from './auth.service.ts'"),
     true,
-    'legacy-api.ts should reuse shared adminBootstrapService from auth.service.ts'
+    'admin.service.ts should reuse shared adminBootstrapService from auth.service.ts'
   );
 
   const discovered = collectExpressRoutes(app).map(

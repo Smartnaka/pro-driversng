@@ -786,7 +786,7 @@ test('Migration and source checks: PostgreSQL rate_limit_buckets exists and in-m
     'utf8'
   );
   const routesSrc = fs.readFileSync(
-    path.resolve(process.cwd(), 'src/server/routes/legacy-api.ts'),
+    path.resolve(process.cwd(), 'src/server/routes/admin.routes.ts'),
     'utf8'
   );
   const combinedServerSrc = `${serverSrc}\n${rateLimitMiddlewareSrc}\n${routesSrc}`;
