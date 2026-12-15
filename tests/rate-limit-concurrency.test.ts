@@ -781,10 +781,19 @@ test('Migration and source checks: PostgreSQL rate_limit_buckets exists and in-m
   assert.doesNotMatch(resetSrc, /interface ThrottleBucket/);
 
   const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
-  assert.doesNotMatch(serverSrc, /new ResetRateLimiter/);
-  assert.match(serverSrc, /createPostgresRateLimiter/);
-  assert.match(serverSrc, /adminSensitiveRateLimit/);
-  assert.match(serverSrc, /adminMutationRateLimit/);
-  assert.match(serverSrc, /adminReadRateLimit/);
-  assert.match(serverSrc, /adminIpFloodRateLimit/);
+  const rateLimitMiddlewareSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/server/middleware/rate-limit.middleware.ts'),
+    'utf8'
+  );
+  const routesSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/server/routes/legacy-api.ts'),
+    'utf8'
+  );
+  const combinedServerSrc = `${serverSrc}\n${rateLimitMiddlewareSrc}\n${routesSrc}`;
+  assert.doesNotMatch(combinedServerSrc, /new ResetRateLimiter/);
+  assert.match(rateLimitMiddlewareSrc, /createPostgresRateLimiter/);
+  assert.match(routesSrc, /adminSensitiveRateLimit/);
+  assert.match(routesSrc, /adminMutationRateLimit/);
+  assert.match(routesSrc, /adminReadRateLimit/);
+  assert.match(routesSrc, /adminIpFloodRateLimit/);
 });
