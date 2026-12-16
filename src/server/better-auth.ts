@@ -308,6 +308,12 @@ export const auth = betterAuth({
       },
       create: {
         before: async (userData) => {
+          console.info(JSON.stringify({
+            event: 'auth.registration.user_create_hook_started',
+            requestedRole:
+              typeof userData.role === 'string' ? userData.role.trim().toUpperCase() : 'CUSTOMER',
+            timestamp: new Date().toISOString(),
+          }));
           const email = String(userData.email || '')
             .trim()
             .toLowerCase();
@@ -367,6 +373,12 @@ export const auth = betterAuth({
         },
         after: async (createdUser) => {
           const userId = Number(createdUser.id);
+          console.info(JSON.stringify({
+            event: 'auth.registration.user_created',
+            userId: Number.isInteger(userId) ? userId : null,
+            role: typeof createdUser.role === 'string' ? createdUser.role : 'CUSTOMER',
+            timestamp: new Date().toISOString(),
+          }));
           if (!Number.isInteger(userId) || userId <= 0) return;
 
           const role =
@@ -441,7 +453,21 @@ export const auth = betterAuth({
                   ? 'Complete your fleet verification and submit vehicles for admin approval.'
                   : 'Complete your rider preferences to streamline future bookings.',
             linkUrl: '/onboarding',
-          }).catch(() => undefined);
+          }).catch((error: unknown) => {
+            console.error(JSON.stringify({
+              event: 'auth.registration.welcome_notification_failed',
+              userId,
+              errorName: error instanceof Error ? error.name : 'UnknownError',
+              timestamp: new Date().toISOString(),
+            }));
+          });
+
+          console.info(JSON.stringify({
+            event: 'auth.registration.post_create_completed',
+            userId,
+            role,
+            timestamp: new Date().toISOString(),
+          }));
         },
       },
     },
