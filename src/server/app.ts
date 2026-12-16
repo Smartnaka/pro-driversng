@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import express, { type Request } from 'express';
 import { toNodeHandler } from 'better-auth/node';
 import './config/env.ts';
@@ -15,6 +16,40 @@ export function createApp(): express.Express {
   const instance = express();
   instance.set('trust proxy', 1);
   instance.use(createCorsMiddleware());
+
+  // Add safe diagnostics for email registration without logging credentials or PII.
+  instance.use('/api/auth', (req, res, next) => {
+    if (req.method !== 'POST' || req.path !== '/sign-up/email') {
+      return next();
+    }
+
+    const requestId = randomUUID();
+    const startedAt = Date.now();
+    res.setHeader('X-Request-Id', requestId);
+    console.info(
+      JSON.stringify({
+        event: 'auth.registration.request_started',
+        requestId,
+        method: req.method,
+        path: '/api/auth/sign-up/email',
+        timestamp: new Date().toISOString(),
+      })
+    );
+
+    res.on('finish', () => {
+      console.info(
+        JSON.stringify({
+          event: 'auth.registration.request_finished',
+          requestId,
+          statusCode: res.statusCode,
+          durationMs: Date.now() - startedAt,
+          timestamp: new Date().toISOString(),
+        })
+      );
+    });
+
+    next();
+  });
 
   // Mount Better Auth handler BEFORE express.json() so request streams are preserved
   instance.all('/api/auth/*', toNodeHandler(auth));
