@@ -1,5 +1,7 @@
 import express, { type Request } from 'express';
+import { toNodeHandler } from 'better-auth/node';
 import './config/env.ts';
+import { auth } from './better-auth.ts';
 import {
   isProductionRuntime,
   isVercelRuntime,
@@ -13,6 +15,9 @@ export function createApp(): express.Express {
   const instance = express();
   instance.set('trust proxy', 1);
   instance.use(createCorsMiddleware());
+
+  // Mount Better Auth handler BEFORE express.json() so request streams are preserved
+  instance.all('/api/auth/*', toNodeHandler(auth));
 
   // Capture rawBody for Paystack HMAC-SHA512 webhook signature verification
   instance.use(

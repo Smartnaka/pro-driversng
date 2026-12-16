@@ -1,6 +1,6 @@
 import type { Express } from 'express';
+import { createAccountRouter } from './account.routes.ts';
 import { createAdminRouter } from './admin.routes.ts';
-import { createAuthRouter } from './auth.routes.ts';
 import {
   createBookingsRouter,
   createPricingRouter,
@@ -23,7 +23,7 @@ import {
 
 export function registerApiRoutes(app: Express): void {
   app.use('/api', createSystemRouter());
-  app.use('/api/auth', createAuthRouter());
+  app.use('/api/account', createAccountRouter());
   app.use('/api/notifications', createNotificationsRouter());
   app.use('/api/drivers', createPublicDriversRouter());
   app.use('/api/driver', createDriverPortalRouter());

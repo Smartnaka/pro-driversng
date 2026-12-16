@@ -3,28 +3,16 @@ import {
   createRateLimitMiddleware,
 } from '../rate-limit.ts';
 
-export const loginRateLimiter = createPostgresRateLimiter({
-  keyPrefix: 'auth:login',
-});
-
-export const registerRateLimiter = createPostgresRateLimiter({
-  keyPrefix: 'auth:register',
-});
-
 export const adminBootstrapRateLimiter = createPostgresRateLimiter({
-  keyPrefix: 'auth:admin-bootstrap',
+  keyPrefix: 'account:admin-bootstrap',
 });
 
-export const firebaseSyncRateLimiter = createPostgresRateLimiter({
-  keyPrefix: 'auth:firebase-sync',
+export const partnerRoleRateLimiter = createPostgresRateLimiter({
+  keyPrefix: 'account:partner-role',
 });
 
 export const accountActionRateLimiter = createPostgresRateLimiter({
-  keyPrefix: 'auth:account',
-});
-
-export const passwordResetRateLimiter = createPostgresRateLimiter({
-  keyPrefix: 'auth:pwreset',
+  keyPrefix: 'account:action',
 });
 
 export const adminApiRateLimiter = createPostgresRateLimiter({

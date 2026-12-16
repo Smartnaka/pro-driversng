@@ -918,8 +918,8 @@ test('PostgreSQL live concurrency, row locks, GiST exclusion constraints, and av
     const [customerUser] = await db
       .insert(users)
       .values({
-        uid: `uid_cust_${suffix}`,
         email: `cust_conc_${suffix}@example.com`,
+        emailVerified: true,
         fullName: 'Concurrency Customer',
         role: 'CUSTOMER',
         isActive: true,
@@ -930,8 +930,8 @@ test('PostgreSQL live concurrency, row locks, GiST exclusion constraints, and av
     const [driverUser] = await db
       .insert(users)
       .values({
-        uid: `uid_drv_${suffix}`,
         email: `drv_conc_${suffix}@example.com`,
+        emailVerified: true,
         fullName: 'Concurrency Driver',
         role: 'DRIVER',
         isActive: true,
@@ -942,8 +942,8 @@ test('PostgreSQL live concurrency, row locks, GiST exclusion constraints, and av
     const [ownerUser] = await db
       .insert(users)
       .values({
-        uid: `uid_own_${suffix}`,
         email: `own_conc_${suffix}@example.com`,
+        emailVerified: true,
         fullName: 'Concurrency Owner',
         role: 'VEHICLE_OWNER',
         isActive: true,

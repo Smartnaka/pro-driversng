@@ -7,6 +7,10 @@ import test from 'node:test';
 import express, { type Request } from 'express';
 import { normalizeApiBaseUrl, resolveApiUrl } from '../src/lib/api.ts';
 import {
+  getTrustedAuthOrigins,
+  resolveBetterAuthBaseUrl,
+} from '../src/server/better-auth.ts';
+import {
   getAllowedCorsOrigins,
   getBackendUrl,
   getFrontendUrl,
@@ -15,7 +19,6 @@ import {
   createCorsMiddleware,
   isOriginAllowedForCors,
 } from '../src/server/middleware/cors.middleware.ts';
-import { verifyCookieCsrfProtection } from '../src/server/sessions.ts';
 import { parseInitializePaymentRequest } from '../src/server/validators/payment.validator.ts';
 
 test('1. Frontend API URL resolver honors VITE_API_BASE_URL and preserves local relative paths', () => {
@@ -30,8 +33,8 @@ test('1. Frontend API URL resolver honors VITE_API_BASE_URL and preserves local 
   assert.equal(resolveApiUrl('/api/health', ''), '/api/health');
   assert.equal(resolveApiUrl('api/drivers', ''), '/api/drivers');
   assert.equal(
-    resolveApiUrl('/api/auth/me', 'https://prodriversng-api.onrender.com/'),
-    'https://prodriversng-api.onrender.com/api/auth/me'
+    resolveApiUrl('/api/account/me', 'https://prodriversng-api.onrender.com/'),
+    'https://prodriversng-api.onrender.com/api/account/me'
   );
   assert.equal(
     resolveApiUrl(
@@ -45,17 +48,17 @@ test('1. Frontend API URL resolver honors VITE_API_BASE_URL and preserves local 
 test('2. Production CORS middleware allows Vercel domain with credentials and blocks unauthorized origins', async () => {
   const prodEnv: NodeJS.ProcessEnv = {
     NODE_ENV: 'production',
-    FRONTEND_URL: 'https://prodriversng.vercel.app/',
+    FRONTEND_URL: 'https://pro-driversng.vercel.app/',
     CORS_ALLOWED_ORIGINS: 'https://app.prodrivers.ng',
   };
 
   const origins = getAllowedCorsOrigins(prodEnv);
-  assert.equal(origins.has('https://prodriversng.vercel.app'), true);
+  assert.equal(origins.has('https://pro-driversng.vercel.app'), true);
   assert.equal(origins.has('https://app.prodrivers.ng'), true);
 
   assert.equal(
     isOriginAllowedForCors(
-      'https://prodriversng.vercel.app',
+      'https://pro-driversng.vercel.app',
       { host: 'prodriversng-api.onrender.com' },
       prodEnv
     ),
@@ -85,14 +88,14 @@ test('2. Production CORS middleware allows Vercel domain with credentials and bl
     const allowedPreflight = await fetch(`${baseUrl}/api/health`, {
       method: 'OPTIONS',
       headers: {
-        Origin: 'https://prodriversng.vercel.app',
+        Origin: 'https://pro-driversng.vercel.app',
         'Access-Control-Request-Method': 'POST',
       },
     });
     assert.equal(allowedPreflight.status, 204);
     assert.equal(
       allowedPreflight.headers.get('access-control-allow-origin'),
-      'https://prodriversng.vercel.app'
+      'https://pro-driversng.vercel.app'
     );
     assert.equal(
       allowedPreflight.headers.get('access-control-allow-credentials'),
@@ -119,38 +122,20 @@ test('2. Production CORS middleware allows Vercel domain with credentials and bl
   }
 });
 
-test('3. Cross-origin cookie CSRF accepts configured Vercel origin and rejects attacker origins', () => {
+test('3. Better Auth trusted origins accept Vercel frontend and Render backend and reject untrusted origins', () => {
   const splitEnv: NodeJS.ProcessEnv = {
     NODE_ENV: 'production',
-    FRONTEND_URL: 'https://prodriversng.vercel.app',
+    FRONTEND_URL: 'https://pro-driversng.vercel.app',
+    BETTER_AUTH_URL: 'https://prodriversng-api.onrender.com',
   };
 
+  const trusted = new Set(getTrustedAuthOrigins(splitEnv));
+  assert.equal(trusted.has('https://pro-driversng.vercel.app'), true);
+  assert.equal(trusted.has('https://prodriversng-api.onrender.com'), true);
+  assert.equal(trusted.has('https://evil.attacker'), false);
   assert.equal(
-    verifyCookieCsrfProtection(
-      {
-        method: 'POST',
-        headers: {
-          host: 'prodriversng-api.onrender.com',
-          origin: 'https://prodriversng.vercel.app',
-        },
-      },
-      splitEnv
-    ),
-    true
-  );
-
-  assert.equal(
-    verifyCookieCsrfProtection(
-      {
-        method: 'POST',
-        headers: {
-          host: 'prodriversng-api.onrender.com',
-          origin: 'https://evil.attacker',
-        },
-      },
-      splitEnv
-    ),
-    false
+    resolveBetterAuthBaseUrl(splitEnv),
+    'https://prodriversng-api.onrender.com'
   );
 });
 
@@ -158,10 +143,10 @@ test('4. Frontend and backend URL helpers route Paystack callback to Vercel fron
   const prevFrontend = process.env.FRONTEND_URL;
   const prevApp = process.env.APP_URL;
   try {
-    process.env.FRONTEND_URL = 'https://prodriversng.vercel.app/';
+    process.env.FRONTEND_URL = 'https://pro-driversng.vercel.app/';
     process.env.APP_URL = 'https://prodriversng-api.onrender.com/';
 
-    assert.equal(getFrontendUrl(), 'https://prodriversng.vercel.app');
+    assert.equal(getFrontendUrl(), 'https://pro-driversng.vercel.app');
     assert.equal(getBackendUrl(), 'https://prodriversng-api.onrender.com');
 
     const fakeReq = {
@@ -174,7 +159,7 @@ test('4. Frontend and backend URL helpers route Paystack callback to Vercel fron
 
     const parsed = parseInitializePaymentRequest(fakeReq);
     assert.equal(parsed.bookingId, 42);
-    assert.equal(parsed.appUrl, 'https://prodriversng.vercel.app');
+    assert.equal(parsed.appUrl, 'https://pro-driversng.vercel.app');
   } finally {
     if (prevFrontend === undefined) delete process.env.FRONTEND_URL;
     else process.env.FRONTEND_URL = prevFrontend;
@@ -184,21 +169,24 @@ test('4. Frontend and backend URL helpers route Paystack callback to Vercel fron
   }
 });
 
-test('5. render.yaml defines persistent Express web service, Render PostgreSQL, /api/health, and no destructive auto-migrations', () => {
+test('5. render.yaml defines persistent Express web service, Neon DATABASE_URL, Better Auth config, and /api/health', () => {
   const renderYamlPath = path.resolve(process.cwd(), 'render.yaml');
   assert.equal(fs.existsSync(renderYamlPath), true);
 
   const yaml = fs.readFileSync(renderYamlPath, 'utf8');
-  assert.match(yaml, /name:\s*prodriversng-db/);
   assert.match(yaml, /name:\s*prodriversng-api/);
   assert.match(yaml, /type:\s*web/);
   assert.match(yaml, /runtime:\s*node/);
   assert.match(yaml, /startCommand:\s*npm start/);
   assert.match(yaml, /healthCheckPath:\s*\/api\/health/);
   assert.match(yaml, /key:\s*DATABASE_URL/);
-  assert.match(yaml, /key:\s*AUTH_SESSION_SECRET/);
+  assert.match(yaml, /key:\s*BETTER_AUTH_SECRET/);
+  assert.match(yaml, /key:\s*BETTER_AUTH_URL/);
+  assert.match(yaml, /key:\s*GOOGLE_CLIENT_ID/);
+  assert.match(yaml, /key:\s*GOOGLE_CLIENT_SECRET/);
   assert.match(yaml, /key:\s*FRONTEND_URL/);
   assert.match(yaml, /key:\s*CORS_ALLOWED_ORIGINS/);
+  assert.match(yaml, /https:\/\/pro-driversng\.vercel\.app/);
   assert.match(yaml, /key:\s*PAYSTACK_SECRET_KEY/);
 
   assert.doesNotMatch(yaml, /drizzle-kit\s+push|drizzle-kit\s+migrate|--force/i);

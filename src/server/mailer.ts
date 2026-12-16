@@ -4,7 +4,9 @@ import tls from 'node:tls';
 export interface ResetEmailPayload {
   to: string;
   fullName: string;
-  resetCode: string;
+  resetUrl?: string;
+  resetToken?: string;
+  resetCode?: string;
   expiresInMinutes: number;
 }
 
@@ -14,26 +16,48 @@ export interface MailTransport {
 }
 
 function buildResetEmailContent(payload: ResetEmailPayload) {
-  const subject = 'Your ProDrivers Password Reset Code';
-  const text = [
+  const subject = 'Reset Your ProDrivers Password';
+  const resetSecretOrLink = payload.resetUrl || payload.resetToken || payload.resetCode || '';
+  const textLines = [
     `Hello ${payload.fullName || 'there'},`,
     '',
     'We received a request to reset your ProDrivers account password.',
-    `Your verification code is: ${payload.resetCode}`,
+  ];
+
+  if (payload.resetUrl) {
+    textLines.push(`Open this secure link to set a new password: ${payload.resetUrl}`);
+  }
+  if (payload.resetToken) {
+    textLines.push(`Reset token: ${payload.resetToken}`);
+  } else if (payload.resetCode) {
+    textLines.push(`Your verification code is: ${payload.resetCode}`);
+  }
+
+  textLines.push(
     '',
-    `This code expires in ${payload.expiresInMinutes} minutes and becomes invalid after 5 failed attempts.`,
-    'If you did not request a password reset, you can safely ignore this email.',
-  ].join('\n');
+    `This reset request expires in ${payload.expiresInMinutes} minutes.`,
+    'If you did not request a password reset, you can safely ignore this email.'
+  );
+  const text = textLines.join('\n');
 
   const html = `
     <div style="font-family: Inter, Arial, sans-serif; max-width: 520px; margin: 0 auto; color: #111315;">
       <h2 style="margin-bottom: 12px;">ProDrivers Password Reset</h2>
       <p>Hello ${escapeHtml(payload.fullName || 'there')},</p>
-      <p>We received a request to reset your ProDrivers account password. Enter the verification code below to set a new password:</p>
-      <p style="font-family: monospace; font-size: 20px; font-weight: 700; letter-spacing: 0.08em; padding: 14px 18px; background: #F5F6F8; border-radius: 8px; display: inline-block;">
-        ${escapeHtml(payload.resetCode)}
-      </p>
-      <p style="font-size: 13px; color: #525866;">This code expires in ${payload.expiresInMinutes} minutes. If you did not request this change, you can ignore this email.</p>
+      <p>We received a request to reset your ProDrivers account password.</p>
+      ${
+        payload.resetUrl
+          ? `<p style="margin: 18px 0;">
+               <a href="${escapeHtml(payload.resetUrl)}" style="display: inline-block; padding: 12px 20px; background: #0f4c3a; color: #ffffff; text-decoration: none; border-radius: 8px; font-weight: 600;">
+                 Set New Password
+               </a>
+             </p>
+             <p style="font-size: 12px; color: #525866; word-break: break-all;">Or copy this link: ${escapeHtml(payload.resetUrl)}</p>`
+          : `<p style="font-family: monospace; font-size: 20px; font-weight: 700; letter-spacing: 0.08em; padding: 14px 18px; background: #F5F6F8; border-radius: 8px; display: inline-block;">
+               ${escapeHtml(resetSecretOrLink)}
+             </p>`
+      }
+      <p style="font-size: 13px; color: #525866;">This link expires in ${payload.expiresInMinutes} minutes. If you did not request this change, you can ignore this email.</p>
     </div>
   `.trim();
 

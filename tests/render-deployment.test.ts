@@ -88,7 +88,7 @@ test('5. startServer binds to 0.0.0.0 on process.env.PORT without Vite in produc
     process.env.NODE_ENV = 'production';
     process.env.RENDER = 'true';
     process.env.PORT = String(freePort);
-    process.env.AUTH_SESSION_SECRET = 'render_prod_session_secret_at_least_32_chars';
+    process.env.BETTER_AUTH_SECRET = 'render_prod_session_secret_at_least_32_chars';
     delete process.env.VERCEL;
     delete process.env.VERCEL_ENV;
 
@@ -125,7 +125,7 @@ test('6. Production child process via tsx server.ts listens on PORT, serves /api
       NODE_ENV: 'production',
       RENDER: 'true',
       PORT: String(freePort),
-      AUTH_SESSION_SECRET: 'render_subprocess_session_secret_32_chars_min',
+      BETTER_AUTH_SECRET: 'render_subprocess_session_secret_32_chars_min',
       VERCEL: '',
       VERCEL_ENV: '',
     },

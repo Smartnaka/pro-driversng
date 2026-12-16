@@ -95,7 +95,7 @@ class InMemorySeedRepository implements SeedRepository {
     input: DemoUserSeedInput
   ): Promise<{ id: number | null; status: InsertOutcome }> {
     const email = input.email.trim().toLowerCase();
-    const existing = this.users.find((u) => u.uid === input.uid || u.email === email);
+    const existing = this.users.find((u) => u.email === email);
     if (existing) {
       if (!existing.isDemo) {
         return { id: null, status: 'protected_real' };
@@ -474,24 +474,22 @@ test('7 & 8. Server health and normal API requests never invoke seed logic and e
     assert.equal(seedPostRes.status, 404);
 
     // Registration attempt requesting ADMIN is explicitly rejected with 403
-    const regAdminRes = await fetch(`${baseUrl}/api/auth/register`, {
+    const regAdminRes = await fetch(`${baseUrl}/api/auth/sign-up/email`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         email: 'attacker@example.com',
         password: 'StrongPassword!123',
-        confirmPassword: 'StrongPassword!123',
-        fullName: 'Attacker User',
+        name: 'Attacker User',
         role: 'ADMIN',
       }),
     });
     assert.equal(regAdminRes.status, 403);
     const regAdminBody = (await regAdminRes.json()) as {
-      success: boolean;
-      error: { code: string };
+      code?: string;
+      message?: string;
     };
-    assert.equal(regAdminBody.success, false);
-    assert.equal(regAdminBody.error.code, 'FORBIDDEN');
+    assert.equal(regAdminBody.code, 'FORBIDDEN');
 
     // Unauthenticated booking request returns 401 cleanly without seeding
     const bookingRes = await fetch(`${baseUrl}/api/bookings`, {
@@ -511,7 +509,7 @@ test('9. Production application startup never invokes seed logic', async () => {
   try {
     process.env.NODE_ENV = 'production';
     process.env.VERCEL_ENV = 'production';
-    process.env.AUTH_SESSION_SECRET = 'prod_verification_session_secret_32_chars_min';
+    process.env.BETTER_AUTH_SECRET = 'prod_verification_session_secret_32_chars_min';
 
     srv = await startServer({ port: 0, host: '127.0.0.1' });
     const address = srv.address() as AddressInfo;
@@ -545,7 +543,6 @@ test('10. Repeated authorized seed execution is idempotent, protects real users,
   repo.settings.set('commission_rate_pct', '12');
   repo.users.push({
     id: 999,
-    uid: 'real-firebase-uid-1',
     email: 'adaeze.eze@demo.prodrivers.ng',
     fullName: 'Real Customer Account',
     phone: '+234 800 111 2222',

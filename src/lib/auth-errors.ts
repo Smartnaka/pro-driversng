@@ -28,9 +28,9 @@ export const AUTH_ERROR_DEFAULT_MESSAGES: Record<AuthErrorCode, string> = {
   WEAK_PASSWORD:
     'Password must be at least 8 characters and include a letter and a number.',
   PASSWORD_MISMATCH: 'Passwords do not match.',
-  INVALID_RESET_TOKEN: 'This reset code is invalid or has already been used.',
+  INVALID_RESET_TOKEN: 'This reset token is invalid or has already been used.',
   RESET_TOKEN_EXPIRED:
-    'This reset code has expired. Request a new code to continue.',
+    'This reset token has expired. Request a new password reset link to continue.',
   TOO_MANY_ATTEMPTS: 'Too many attempts. Please try again later.',
   UNAUTHORIZED: 'Sign in to continue.',
   FORBIDDEN: 'You do not have permission to perform this action.',
@@ -137,7 +137,6 @@ export function parseServerErrorResponse(
   if (body && typeof body === 'object' && !Array.isArray(body)) {
     const obj = body as Record<string, unknown>;
 
-    // Standardised envelope: { success: false, error: { code, message, fieldErrors?, retryAfterSeconds? } }
     if (
       obj.error &&
       typeof obj.error === 'object' &&
@@ -171,7 +170,6 @@ export function parseServerErrorResponse(
       };
     }
 
-    // Legacy string error envelope: { error: "..." } or { message: "..." }
     const legacyMessage =
       typeof obj.error === 'string' && obj.error.trim()
         ? obj.error.trim()
@@ -207,136 +205,117 @@ function isNetworkLikeError(err: unknown): boolean {
   );
 }
 
-function mapFirebaseErrorCode(code: string): NormalizedAuthError | null {
+function mapBetterAuthErrorCode(
+  code: string,
+  rawMessage?: string,
+  status?: number
+): NormalizedAuthError | null {
   switch (code) {
-    case 'auth/popup-blocked':
-      return {
-        code: AUTH_ERROR_CODES.VALIDATION_ERROR,
-        message:
-          'Your browser blocked the Google sign-in popup. Allow popups for this site and try again.',
-        fieldErrors: {},
-        isNetworkError: false,
-        isSessionExpired: false,
-      };
-    case 'auth/popup-closed-by-user':
-      return {
-        code: AUTH_ERROR_CODES.VALIDATION_ERROR,
-        message:
-          'The Google sign-in window was closed before completing sign-in. Try again.',
-        fieldErrors: {},
-        isNetworkError: false,
-        isSessionExpired: false,
-      };
-    case 'auth/cancelled-popup-request':
-      return {
-        code: AUTH_ERROR_CODES.VALIDATION_ERROR,
-        message: 'Google sign-in was cancelled. Please try again.',
-        fieldErrors: {},
-        isNetworkError: false,
-        isSessionExpired: false,
-      };
-    case 'auth/unauthorized-domain':
-      return {
-        code: AUTH_ERROR_CODES.FORBIDDEN,
-        message:
-          'Google Sign-In is unavailable on this domain. Sign in with your email and password instead.',
-        fieldErrors: {},
-        isNetworkError: false,
-        isSessionExpired: false,
-      };
-    case 'auth/network-request-failed':
-      return {
-        code: AUTH_ERROR_CODES.NETWORK_ERROR,
-        message: AUTH_ERROR_DEFAULT_MESSAGES.NETWORK_ERROR,
-        fieldErrors: {},
-        isNetworkError: true,
-        isSessionExpired: false,
-      };
-    case 'auth/too-many-requests':
-      return {
-        code: AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS,
-        message: AUTH_ERROR_DEFAULT_MESSAGES.TOO_MANY_ATTEMPTS,
-        fieldErrors: {},
-        isNetworkError: false,
-        isSessionExpired: false,
-      };
-    case 'auth/user-disabled':
-      return {
-        code: AUTH_ERROR_CODES.FORBIDDEN,
-        message:
-          'This account has been deactivated. Contact support if you need help.',
-        fieldErrors: {},
-        isNetworkError: false,
-        isSessionExpired: false,
-      };
-    case 'auth/account-exists-with-different-credential':
-      return {
-        code: AUTH_ERROR_CODES.EMAIL_ALREADY_EXISTS,
-        message:
-          'An account already exists with this email using a different sign-in method.',
-        fieldErrors: {},
-        isNetworkError: false,
-        isSessionExpired: false,
-      };
-    case 'auth/invalid-credential':
-    case 'auth/wrong-password':
-    case 'auth/user-not-found':
+    case 'INVALID_EMAIL_OR_PASSWORD':
+    case 'INVALID_PASSWORD':
+    case 'USER_NOT_FOUND':
+    case 'CREDENTIAL_ACCOUNT_NOT_FOUND':
       return {
         code: AUTH_ERROR_CODES.INVALID_CREDENTIALS,
         message: AUTH_ERROR_DEFAULT_MESSAGES.INVALID_CREDENTIALS,
-        fieldErrors: {},
+        fieldErrors:
+          code === 'INVALID_PASSWORD'
+            ? { currentPassword: 'Current password is incorrect.' }
+            : {},
+        status: status ?? 401,
         isNetworkError: false,
         isSessionExpired: false,
       };
-    case 'auth/invalid-email':
+    case 'INVALID_EMAIL':
       return {
         code: AUTH_ERROR_CODES.INVALID_EMAIL,
         message: AUTH_ERROR_DEFAULT_MESSAGES.INVALID_EMAIL,
         fieldErrors: { email: AUTH_ERROR_DEFAULT_MESSAGES.INVALID_EMAIL },
+        status: status ?? 400,
         isNetworkError: false,
         isSessionExpired: false,
       };
-    case 'auth/email-already-in-use':
+    case 'USER_ALREADY_EXISTS':
+    case 'USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL':
+    case 'EMAIL_ALREADY_EXISTS':
       return {
         code: AUTH_ERROR_CODES.EMAIL_ALREADY_EXISTS,
         message: AUTH_ERROR_DEFAULT_MESSAGES.EMAIL_ALREADY_EXISTS,
         fieldErrors: {
           email: 'An account with this email address already exists.',
         },
+        status: status ?? 409,
         isNetworkError: false,
         isSessionExpired: false,
       };
-    case 'auth/weak-password':
+    case 'PASSWORD_TOO_SHORT':
+    case 'PASSWORD_TOO_LONG':
       return {
         code: AUTH_ERROR_CODES.WEAK_PASSWORD,
         message: AUTH_ERROR_DEFAULT_MESSAGES.WEAK_PASSWORD,
         fieldErrors: {
           password: AUTH_ERROR_DEFAULT_MESSAGES.WEAK_PASSWORD,
         },
+        status: status ?? 400,
         isNetworkError: false,
         isSessionExpired: false,
       };
-    case 'auth/id-token-expired':
-    case 'auth/user-token-expired':
-    case 'auth/requires-recent-login':
+    case 'INVALID_TOKEN':
+      return {
+        code: AUTH_ERROR_CODES.INVALID_RESET_TOKEN,
+        message: AUTH_ERROR_DEFAULT_MESSAGES.INVALID_RESET_TOKEN,
+        fieldErrors: {
+          token: AUTH_ERROR_DEFAULT_MESSAGES.INVALID_RESET_TOKEN,
+        },
+        status: status ?? 400,
+        isNetworkError: false,
+        isSessionExpired: false,
+      };
+    case 'TOKEN_EXPIRED':
+      return {
+        code: AUTH_ERROR_CODES.RESET_TOKEN_EXPIRED,
+        message: AUTH_ERROR_DEFAULT_MESSAGES.RESET_TOKEN_EXPIRED,
+        fieldErrors: {
+          token: AUTH_ERROR_DEFAULT_MESSAGES.RESET_TOKEN_EXPIRED,
+        },
+        status: status ?? 400,
+        isNetworkError: false,
+        isSessionExpired: false,
+      };
+    case 'SESSION_EXPIRED':
       return {
         code: AUTH_ERROR_CODES.SESSION_EXPIRED,
         message: AUTH_ERROR_DEFAULT_MESSAGES.SESSION_EXPIRED,
         fieldErrors: {},
+        status: status ?? 401,
         isNetworkError: false,
         isSessionExpired: true,
       };
+    case 'TOO_MANY_REQUESTS':
+      return {
+        code: AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS,
+        message: AUTH_ERROR_DEFAULT_MESSAGES.TOO_MANY_ATTEMPTS,
+        fieldErrors: {},
+        status: status ?? 429,
+        isNetworkError: false,
+        isSessionExpired: false,
+      };
+    case 'FAILED_TO_CREATE_USER':
+    case 'FAILED_TO_CREATE_SESSION':
+      return {
+        code:
+          status === 403
+            ? AUTH_ERROR_CODES.FORBIDDEN
+            : AUTH_ERROR_CODES.VALIDATION_ERROR,
+        message:
+          rawMessage?.trim() ||
+          'Unable to complete sign-in with this account.',
+        fieldErrors: {},
+        status: status ?? 400,
+        isNetworkError: false,
+        isSessionExpired: false,
+      };
     default:
-      if (code.startsWith('auth/')) {
-        return {
-          code: AUTH_ERROR_CODES.SERVER_ERROR,
-          message:
-            'Google Sign-In could not be completed. Please try again or use email sign-in.',
-          fieldErrors: {},
-          isNetworkError: false,
-          isSessionExpired: false,
-        };
-      }
       return null;
   }
 }
@@ -363,18 +342,22 @@ export function normalizeAuthError(
 
   if (typeof err === 'object' && err !== null && 'code' in err) {
     const rawCode = String((err as { code?: unknown }).code || '');
-    const firebaseMapped = mapFirebaseErrorCode(rawCode);
-    if (firebaseMapped) {
-      return firebaseMapped;
+    const rawMsg =
+      'message' in err && typeof (err as { message?: unknown }).message === 'string'
+        ? (err as { message: string }).message
+        : undefined;
+    const rawStatus =
+      'status' in err && typeof (err as { status?: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : undefined;
+
+    const betterAuthMapped = mapBetterAuthErrorCode(rawCode, rawMsg, rawStatus);
+    if (betterAuthMapped) {
+      return betterAuthMapped;
     }
 
     if (isAuthErrorCode(rawCode)) {
-      const msg =
-        'message' in err &&
-        typeof (err as { message?: unknown }).message === 'string' &&
-        (err as { message: string }).message.trim()
-          ? (err as { message: string }).message.trim()
-          : AUTH_ERROR_DEFAULT_MESSAGES[rawCode];
+      const msg = rawMsg?.trim() || AUTH_ERROR_DEFAULT_MESSAGES[rawCode];
       return {
         code: rawCode,
         message: msg,
@@ -382,6 +365,7 @@ export function normalizeAuthError(
           'fieldErrors' in err
             ? sanitizeFieldErrors((err as { fieldErrors?: unknown }).fieldErrors)
             : {},
+        status: rawStatus,
         isNetworkError: rawCode === AUTH_ERROR_CODES.NETWORK_ERROR,
         isSessionExpired: rawCode === AUTH_ERROR_CODES.SESSION_EXPIRED,
       };
@@ -399,21 +383,35 @@ export function normalizeAuthError(
   }
 
   const rawMessage =
-    err instanceof Error && err.message.trim() ? err.message.trim() : '';
+    typeof err === 'object' &&
+    err !== null &&
+    'message' in err &&
+    typeof (err as { message?: unknown }).message === 'string' &&
+    (err as { message: string }).message.trim()
+      ? (err as { message: string }).message.trim()
+      : '';
 
-  // Never surface raw Firebase internals or opaque JSON/HTML errors
   const looksInternal =
     !rawMessage ||
-    /Firebase:\s*Error|SQL|Postgres|SELECT\s|INSERT\s|<!DOCTYPE|<html|SyntaxError|Unexpected token/i.test(
+    /SQL|Postgres|SELECT\s|INSERT\s|<!DOCTYPE|<html|SyntaxError|Unexpected token/i.test(
       rawMessage
     );
 
+  const rawStatus =
+    typeof err === 'object' &&
+    err !== null &&
+    'status' in err &&
+    typeof (err as { status?: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : undefined;
+
   return {
-    code: AUTH_ERROR_CODES.SERVER_ERROR,
+    code: rawStatus ? defaultCodeForStatus(rawStatus) : AUTH_ERROR_CODES.SERVER_ERROR,
     message: looksInternal
       ? fallbackMessage || AUTH_ERROR_DEFAULT_MESSAGES.SERVER_ERROR
       : rawMessage,
     fieldErrors: {},
+    status: rawStatus,
     isNetworkError: false,
     isSessionExpired: false,
   };
@@ -511,17 +509,13 @@ export function validateResetRequestFields(input: {
 }
 
 export function validateResetConfirmFields(input: {
-  email: string;
-  code: string;
+  token: string;
   newPassword: string;
   confirmPassword: string;
 }): AuthFieldErrors {
   const fieldErrors: AuthFieldErrors = {};
-  if (!isValidEmail(input.email)) {
-    fieldErrors.email = AUTH_ERROR_DEFAULT_MESSAGES.INVALID_EMAIL;
-  }
-  if (!input.code.trim()) {
-    fieldErrors.code = 'Enter the reset code sent to your email.';
+  if (!input.token.trim()) {
+    fieldErrors.token = 'Enter or follow the reset token from your email.';
   }
   const pwCheck = checkPasswordRules(input.newPassword);
   if (!pwCheck.valid && pwCheck.message) {

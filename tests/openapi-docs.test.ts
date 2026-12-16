@@ -3,6 +3,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import express from 'express';
+import { getBetterAuthCookieName } from '../src/server/auth.ts';
 import { app } from '../src/server/app.ts';
 import {
   collectExpressRoutes,
@@ -10,11 +11,10 @@ import {
   generateOpenApiSpec,
 } from '../src/server/docs/openapi.ts';
 import { registerDocsRoutes } from '../src/server/routes/docs.routes.ts';
-import { SESSION_COOKIE_NAME } from '../src/server/sessions.ts';
 
 test('1. collectExpressRoutes discovers all Express /api/* routes automatically', () => {
   const discovered = collectExpressRoutes(app);
-  assert.ok(discovered.length >= 55);
+  assert.ok(discovered.length >= 45);
 
   const keys = new Set(
     discovered.map((r) => `${r.method.toUpperCase()} ${r.openApiPath}`)
@@ -24,8 +24,12 @@ test('1. collectExpressRoutes discovers all Express /api/* routes automatically'
   const expected = [
     'GET /api/health',
     'GET /api/config',
-    'POST /api/auth/register',
-    'POST /api/auth/login',
+    'GET /api/account/me',
+    'PATCH /api/account/me',
+    'POST /api/account/partner-role',
+    'POST /api/account/set-password',
+    'POST /api/account/deactivate',
+    'POST /api/account/admin-bootstrap',
     'GET /api/notifications',
     'GET /api/drivers',
     'GET /api/drivers/{id}',
@@ -67,8 +71,7 @@ test('2. generateOpenApiSpec produces a valid OpenAPI 3.0.3 spec covering every 
   };
   assert.equal(cookieScheme.type, 'apiKey');
   assert.equal(cookieScheme.in, 'cookie');
-  assert.equal(cookieScheme.name, SESSION_COOKIE_NAME);
-  assert.ok(spec.components.securitySchemes.bearerAuth);
+  assert.equal(cookieScheme.name, getBetterAuthCookieName());
   assert.ok(spec.components.securitySchemes.paystackSignature);
 
   for (const route of discovered) {

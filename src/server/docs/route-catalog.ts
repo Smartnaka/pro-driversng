@@ -28,7 +28,6 @@ export interface OpenApiOperationMetadata {
 
 const AUTH_SECURITY: Array<Record<string, string[]>> = [
   { cookieAuth: [] },
-  { bearerAuth: [] },
 ];
 
 function jsonBody(
@@ -88,8 +87,8 @@ export const OPENAPI_COMPONENTS_SCHEMAS: Record<string, unknown> = {
     type: 'object',
     properties: {
       id: { type: 'integer' },
-      uid: { type: 'string' },
       email: { type: 'string', format: 'email' },
+      emailVerified: { type: 'boolean' },
       fullName: { type: 'string' },
       phone: { type: 'string', nullable: true },
       role: {
@@ -99,6 +98,7 @@ export const OPENAPI_COMPONENTS_SCHEMAS: Record<string, unknown> = {
       avatarUrl: { type: 'string', nullable: true },
       defaultPickupLocation: { type: 'string', nullable: true },
       onboardingCompleted: { type: 'boolean' },
+      hasPassword: { type: 'boolean' },
       isActive: { type: 'boolean' },
     },
   },
@@ -205,122 +205,9 @@ export const ROUTE_CATALOG: Record<string, OpenApiOperationMetadata> = {
     },
   },
 
-  // ---------------- AUTHENTICATION ----------------
-  'POST /api/auth/register': {
-    tags: ['Authentication'],
-    summary: 'Register a customer, driver, or vehicle owner account',
-    requestBody: jsonBody({
-      type: 'object',
-      required: ['email', 'password', 'confirmPassword', 'fullName', 'phone'],
-      properties: {
-        email: { type: 'string', format: 'email' },
-        password: { type: 'string', format: 'password', minLength: 8 },
-        confirmPassword: { type: 'string', format: 'password' },
-        fullName: { type: 'string' },
-        phone: { type: 'string' },
-        role: { type: 'string', enum: ['CUSTOMER', 'DRIVER', 'VEHICLE_OWNER'] },
-        location: { type: 'string' },
-        companyName: { type: 'string' },
-        yearsExperience: { type: 'integer', minimum: 0 },
-      },
-    }),
-    responses: {
-      '201': { description: 'User registered and session cookie issued' },
-      '400': { description: 'Validation error', content: { 'application/json': { schema: refSchema('AuthErrorResponse') } } },
-      '403': { description: 'Privileged role assignment forbidden' },
-      '409': { description: 'Email already registered' },
-      '429': { description: 'Rate limit exceeded' },
-    },
-  },
-  'POST /api/auth/login': {
-    tags: ['Authentication'],
-    summary: 'Authenticate with email and password',
-    requestBody: jsonBody({
-      type: 'object',
-      required: ['email', 'password'],
-      properties: {
-        email: { type: 'string', format: 'email' },
-        password: { type: 'string', format: 'password' },
-      },
-    }),
-    responses: {
-      '200': { description: 'Authenticated user with HTTP-only session cookie' },
-      '401': { description: 'Invalid credentials' },
-      '429': { description: 'Too many failed attempts' },
-    },
-  },
-  'POST /api/auth/firebase-sync': {
-    tags: ['Authentication'],
-    summary: 'Sync verified Firebase Google user with PostgreSQL session',
-    security: [{ bearerAuth: [] }],
-    requestBody: jsonBody(
-      {
-        type: 'object',
-        properties: {
-          role: { type: 'string', enum: ['CUSTOMER', 'DRIVER', 'VEHICLE_OWNER'] },
-        },
-      },
-      false
-    ),
-    responses: {
-      '200': { description: 'Session synchronized' },
-      '401': { description: 'Invalid or missing Firebase Bearer token' },
-    },
-  },
-  'POST /api/auth/admin-bootstrap': {
-    tags: ['Authentication'],
-    summary: 'One-time restricted admin provisioning',
-    security: AUTH_SECURITY,
-    requestBody: jsonBody(
-      {
-        type: 'object',
-        properties: {
-          bootstrapToken: { type: 'string' },
-        },
-      },
-      false
-    ),
-    responses: {
-      '200': { description: 'Approved user promoted to ADMIN' },
-      '401': { description: 'Authentication required' },
-      '403': { description: 'Bootstrap disabled, already used, or unauthorized identity' },
-    },
-  },
-  'POST /api/auth/password-reset/request': {
-    tags: ['Authentication'],
-    summary: 'Request a password reset code',
-    requestBody: jsonBody({
-      type: 'object',
-      required: ['email'],
-      properties: {
-        email: { type: 'string', format: 'email' },
-      },
-    }),
-    responses: {
-      '200': { description: 'Generic reset acknowledgment (anti-enumeration)' },
-      '429': { description: 'Rate limit exceeded' },
-    },
-  },
-  'POST /api/auth/password-reset/confirm': {
-    tags: ['Authentication'],
-    summary: 'Confirm password reset using emailed token/code',
-    requestBody: jsonBody({
-      type: 'object',
-      required: ['email', 'code', 'newPassword', 'confirmPassword'],
-      properties: {
-        email: { type: 'string', format: 'email' },
-        code: { type: 'string' },
-        newPassword: { type: 'string', format: 'password' },
-        confirmPassword: { type: 'string', format: 'password' },
-      },
-    }),
-    responses: {
-      '200': { description: 'Password updated and existing sessions revoked' },
-      '400': { description: 'Invalid, expired, or exhausted reset token' },
-    },
-  },
-  'GET /api/auth/me': {
-    tags: ['Authentication'],
+  // ---------------- ACCOUNT ----------------
+  'GET /api/account/me': {
+    tags: ['Account'],
     summary: 'Get authenticated user profile and partner state',
     security: AUTH_SECURITY,
     responses: {
@@ -328,33 +215,8 @@ export const ROUTE_CATALOG: Record<string, OpenApiOperationMetadata> = {
       '401': { description: 'Unauthenticated' },
     },
   },
-  'POST /api/auth/logout': {
-    tags: ['Authentication'],
-    summary: 'Revoke current session and clear session cookie',
-    responses: {
-      '200': { description: 'Session logged out' },
-    },
-  },
-  'POST /api/auth/logout-all': {
-    tags: ['Authentication'],
-    summary: 'Revoke all active sessions for current user',
-    security: AUTH_SECURITY,
-    responses: {
-      '200': { description: 'All user sessions revoked' },
-      '401': { description: 'Unauthenticated' },
-    },
-  },
-  'POST /api/auth/session/rotate': {
-    tags: ['Authentication'],
-    summary: 'Rotate current session token',
-    security: AUTH_SECURITY,
-    responses: {
-      '200': { description: 'Session rotated' },
-      '401': { description: 'Unauthenticated' },
-    },
-  },
-  'PATCH /api/auth/me': {
-    tags: ['Authentication'],
+  'PATCH /api/account/me': {
+    tags: ['Account'],
     summary: 'Update authenticated account profile',
     security: AUTH_SECURITY,
     requestBody: jsonBody(
@@ -378,28 +240,45 @@ export const ROUTE_CATALOG: Record<string, OpenApiOperationMetadata> = {
       '401': { description: 'Unauthenticated' },
     },
   },
-  'POST /api/auth/me/password': {
-    tags: ['Authentication'],
-    summary: 'Change current user password',
+  'POST /api/account/partner-role': {
+    tags: ['Account'],
+    summary: 'Promote a customer account to DRIVER or VEHICLE_OWNER during onboarding',
     security: AUTH_SECURITY,
     requestBody: jsonBody({
       type: 'object',
-      required: ['currentPassword', 'newPassword', 'confirmPassword'],
+      required: ['role'],
       properties: {
-        currentPassword: { type: 'string', format: 'password' },
+        role: { type: 'string', enum: ['DRIVER', 'VEHICLE_OWNER'] },
+      },
+    }),
+    responses: {
+      '200': { description: 'Customer account promoted to partner role' },
+      '400': { description: 'Invalid partner role' },
+      '401': { description: 'Authentication required' },
+      '403': { description: 'Privileged role assignment forbidden' },
+    },
+  },
+  'POST /api/account/set-password': {
+    tags: ['Account'],
+    summary: 'Set an initial password for OAuth-provisioned accounts',
+    security: AUTH_SECURITY,
+    requestBody: jsonBody({
+      type: 'object',
+      required: ['newPassword', 'confirmPassword'],
+      properties: {
         newPassword: { type: 'string', format: 'password' },
         confirmPassword: { type: 'string', format: 'password' },
       },
     }),
     responses: {
-      '200': { description: 'Password updated' },
-      '400': { description: 'Validation error' },
-      '401': { description: 'Invalid current password' },
+      '200': { description: 'Initial password set' },
+      '400': { description: 'Validation error or password already configured' },
+      '401': { description: 'Authentication required' },
     },
   },
-  'POST /api/auth/me/deactivate': {
-    tags: ['Authentication'],
-    summary: 'Deactivate current user account',
+  'POST /api/account/deactivate': {
+    tags: ['Account'],
+    summary: 'Deactivate current user account and revoke all sessions',
     security: AUTH_SECURITY,
     requestBody: jsonBody(
       {
@@ -413,6 +292,25 @@ export const ROUTE_CATALOG: Record<string, OpenApiOperationMetadata> = {
     responses: {
       '200': { description: 'Account deactivated and sessions revoked' },
       '401': { description: 'Unauthenticated or password verification failed' },
+    },
+  },
+  'POST /api/account/admin-bootstrap': {
+    tags: ['Account'],
+    summary: 'One-time restricted admin provisioning',
+    security: AUTH_SECURITY,
+    requestBody: jsonBody(
+      {
+        type: 'object',
+        properties: {
+          bootstrapToken: { type: 'string' },
+        },
+      },
+      false
+    ),
+    responses: {
+      '200': { description: 'Approved user promoted to ADMIN' },
+      '401': { description: 'Authentication required' },
+      '403': { description: 'Bootstrap disabled, already used, or unauthorized identity' },
     },
   },
 

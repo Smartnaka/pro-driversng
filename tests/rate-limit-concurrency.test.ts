@@ -4,20 +4,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import test from 'node:test';
 import express from 'express';
-import { hashPassword, verifyPassword } from '../src/server/auth.ts';
-import { AUTH_ERROR_CODES, AuthAppError, sendAuthError } from '../src/server/auth-errors.ts';
-import {
-  LOGIN_MAX_IP_ATTEMPTS,
-  LoginAttemptService,
-  type LoginUserRecord,
-} from '../src/server/login.ts';
-import type { MailTransport, ResetEmailPayload } from '../src/server/mailer.ts';
-import {
-  PasswordResetService,
-  type PasswordResetRepository,
-  type ResetTokenRecord,
-  type ResetUserRecord,
-} from '../src/server/password-reset.ts';
+import { AUTH_ERROR_CODES, sendAuthError } from '../src/server/auth-errors.ts';
 import {
   createPostgresRateLimiter,
   createRateLimitMiddleware,
@@ -192,123 +179,6 @@ class SharedSimulatedPostgresExecutor implements PostgresRateLimitExecutor {
   }
 }
 
-class SharedResetRepository implements PasswordResetRepository {
-  users = new Map<string, ResetUserRecord & { passwordHash: string }>();
-  tokens: ResetTokenRecord[] = [];
-  private nextTokenId = 1;
-
-  seedUser(user: ResetUserRecord & { passwordHash?: string }) {
-    this.users.set(user.email.toLowerCase(), {
-      ...user,
-      email: user.email.toLowerCase(),
-      passwordHash: user.passwordHash ?? 'initial-hash',
-    });
-  }
-
-  async findUserByEmail(email: string): Promise<ResetUserRecord | null> {
-    const u = this.users.get(email.toLowerCase());
-    if (!u) return null;
-    return { id: u.id, email: u.email, fullName: u.fullName, isActive: u.isActive };
-  }
-
-  async invalidateUnusedTokensForUser(userId: number, now: Date = new Date()): Promise<void> {
-    for (const t of this.tokens) {
-      if (t.userId === userId && t.usedAt === null) t.usedAt = now;
-    }
-  }
-
-  async insertResetToken(params: {
-    userId: number;
-    tokenHash: string;
-    expiresAt: Date;
-  }): Promise<ResetTokenRecord> {
-    const rec: ResetTokenRecord = {
-      id: this.nextTokenId++,
-      userId: params.userId,
-      tokenHash: params.tokenHash,
-      attemptCount: 0,
-      expiresAt: params.expiresAt,
-      usedAt: null,
-      createdAt: new Date(),
-    };
-    this.tokens.push(rec);
-    return rec;
-  }
-
-  async findLatestTokenForUser(
-    userId: number,
-    tokenHash: string
-  ): Promise<ResetTokenRecord | null> {
-    for (let i = this.tokens.length - 1; i >= 0; i--) {
-      const t = this.tokens[i];
-      if (t.userId === userId && t.tokenHash === tokenHash) return t;
-    }
-    return null;
-  }
-
-  async recordFailedAttemptForUser(params: {
-    userId: number;
-    maxAttempts: number;
-    now?: Date;
-  }): Promise<{ attempts: number; invalidated: boolean }> {
-    const now = params.now ?? new Date();
-    let maxSeen = 0;
-    let invalidated = false;
-    for (const t of this.tokens) {
-      if (
-        t.userId === params.userId &&
-        t.usedAt === null &&
-        t.expiresAt.getTime() > now.getTime()
-      ) {
-        t.attemptCount = (t.attemptCount ?? 0) + 1;
-        if (t.attemptCount >= params.maxAttempts) {
-          t.usedAt = now;
-          invalidated = true;
-        }
-        if (t.attemptCount > maxSeen) maxSeen = t.attemptCount;
-      }
-    }
-    return { attempts: maxSeen, invalidated };
-  }
-
-  async consumeTokenAndUpdatePassword(params: {
-    userId: number;
-    tokenId: number;
-    passwordHash: string;
-    now?: Date;
-    maxAttempts?: number;
-  }): Promise<boolean> {
-    const now = params.now ?? new Date();
-    const maxAttempts = params.maxAttempts ?? 5;
-    const target = this.tokens.find(
-      (t) =>
-        t.id === params.tokenId &&
-        t.userId === params.userId &&
-        t.usedAt === null &&
-        t.expiresAt.getTime() > now.getTime() &&
-        (t.attemptCount ?? 0) < maxAttempts
-    );
-    if (!target) return false;
-    for (const t of this.tokens) {
-      if (t.userId === params.userId || t.id === params.tokenId) {
-        t.usedAt = now;
-      }
-    }
-    for (const u of this.users.values()) {
-      if (u.id === params.userId) u.passwordHash = params.passwordHash;
-    }
-    return true;
-  }
-}
-
-class MemoryMailTransport implements MailTransport {
-  readonly isConfigured = true;
-  sent: ResetEmailPayload[] = [];
-  async sendPasswordReset(payload: ResetEmailPayload): Promise<void> {
-    this.sent.push(payload);
-  }
-}
-
 async function withExpressApp<T>(
   app: express.Express,
   fn: (baseUrl: string) => Promise<T>
@@ -404,199 +274,6 @@ test('Distributed PostgreSQL rate limiter enforces exact quota across concurrent
   const deleted = await store.pruneExpired(fakeNow, 100);
   assert.equal(deleted, 1);
   assert.equal(pgExecutor.rows.has('auth:register:register:ip:203.0.113.99'), false);
-});
-
-test('Concurrent login brute-force across instances persists lockout across cold starts and handles IP bursts', async () => {
-  const pgExecutor = new SharedSimulatedPostgresExecutor({ ioDelayMs: 4 });
-  let fakeNow = 1_700_000_000_000;
-
-  const usersByEmail = new Map<string, LoginUserRecord>([
-    [
-      'driver@prodrivers.ng',
-      {
-        id: 10,
-        uid: 'local_10',
-        email: 'driver@prodrivers.ng',
-        role: 'DRIVER',
-        passwordHash: hashPassword('StrongDriverPass1'),
-        isActive: true,
-      },
-    ],
-  ]);
-
-  const serviceA = new LoginAttemptService(
-    createPostgresRateLimiter({
-      executor: pgExecutor,
-      keyPrefix: 'auth:login',
-      nowFn: () => fakeNow,
-    })
-  );
-  const serviceB = new LoginAttemptService(
-    createPostgresRateLimiter({
-      executor: pgExecutor,
-      keyPrefix: 'auth:login',
-      nowFn: () => fakeNow,
-    })
-  );
-
-  // Fire 10 simultaneous wrong-password logins across Instance A & B (lockout at 5 failures)
-  const burst = await Promise.all(
-    Array.from({ length: 10 }, (_, i) => {
-      const svc = i % 2 === 0 ? serviceA : serviceB;
-      return svc
-        .authenticate({
-          email: 'driver@prodrivers.ng',
-          password: 'WrongPassword123',
-          clientIp: `192.0.2.${i + 1}`,
-          findUserByEmail: async (email) => usersByEmail.get(email) ?? null,
-          verifyPasswordFn: verifyPassword,
-        })
-        .catch((err: unknown) => err);
-    })
-  );
-
-  const lockouts = burst.filter(
-    (err) => err instanceof AuthAppError && err.code === AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS
-  );
-  assert.ok(lockouts.length >= 6, `Expected at least 6 lockouts, got ${lockouts.length}`);
-
-  // Cold-start Instance C still rejects even the real password while locked out
-  const coldStartServiceC = new LoginAttemptService(
-    createPostgresRateLimiter({
-      executor: pgExecutor,
-      keyPrefix: 'auth:login',
-      nowFn: () => fakeNow,
-    })
-  );
-  await assert.rejects(
-    () =>
-      coldStartServiceC.authenticate({
-        email: 'driver@prodrivers.ng',
-        password: 'StrongDriverPass1',
-        clientIp: '192.0.2.250',
-        findUserByEmail: async (email) => usersByEmail.get(email) ?? null,
-        verifyPasswordFn: verifyPassword,
-      }),
-    (err: unknown) =>
-      (err instanceof RateLimitError ||
-        (err instanceof AuthAppError && err.code === AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS)) &&
-      err.statusCode === 429
-  );
-
-  // Concurrent IP flood across distinct emails enforces LOGIN_MAX_IP_ATTEMPTS (25)
-  const ipFloodResults = await Promise.all(
-    Array.from({ length: LOGIN_MAX_IP_ATTEMPTS + 10 }, (_, i) => {
-      const svc = i % 2 === 0 ? serviceA : serviceB;
-      return svc
-        .authenticate({
-          email: `probe${i}@prodrivers.ng`,
-          password: 'SomePassword1',
-          clientIp: '203.0.113.77',
-          findUserByEmail: async () => null,
-          verifyPasswordFn: verifyPassword,
-        })
-        .catch((err: unknown) => err);
-    })
-  );
-  const ipThrottled = ipFloodResults.filter(
-    (err) => err instanceof RateLimitError && err.statusCode === 429
-  );
-  assert.equal(ipThrottled.length, 10);
-});
-
-test('Concurrent password reset cooldown and confirmation lockout synchronize across instances', async () => {
-  const pgExecutor = new SharedSimulatedPostgresExecutor({ ioDelayMs: 4 });
-  const repo = new SharedResetRepository();
-  repo.seedUser({
-    id: 22,
-    email: 'owner@prodrivers.ng',
-    fullName: 'Fleet Partner',
-    isActive: true,
-  });
-  const mailer = new MemoryMailTransport();
-  let fakeNow = 1_700_000_000_000;
-
-  const resetA = new PasswordResetService({
-    repo,
-    mailer,
-    hashPasswordFn: hashPassword,
-    limiter: createPostgresRateLimiter({
-      executor: pgExecutor,
-      keyPrefix: 'auth:pwreset',
-      nowFn: () => fakeNow,
-    }),
-    nowFn: () => fakeNow,
-  });
-  const resetB = new PasswordResetService({
-    repo,
-    mailer,
-    hashPasswordFn: hashPassword,
-    limiter: createPostgresRateLimiter({
-      executor: pgExecutor,
-      keyPrefix: 'auth:pwreset',
-      nowFn: () => fakeNow,
-    }),
-    nowFn: () => fakeNow,
-  });
-
-  // 10 simultaneous reset requests across Instance A & B -> strictly 1 email sent, 9 throttled
-  const reqResults = await Promise.all(
-    Array.from({ length: 10 }, (_, i) => {
-      const svc = i % 2 === 0 ? resetA : resetB;
-      return svc
-        .requestReset({
-          email: 'owner@prodrivers.ng',
-          clientIp: `198.51.100.${i + 10}`,
-        })
-        .then(() => ({ ok: true as const }))
-        .catch((err: unknown) => ({ ok: false as const, err }));
-    })
-  );
-  assert.equal(reqResults.filter((r) => r.ok).length, 1);
-  assert.equal(reqResults.filter((r) => !r.ok).length, 9);
-  assert.equal(mailer.sent.length, 1);
-
-  const realCode = mailer.sent[0].resetCode;
-
-  // 8 parallel wrong confirm attempts across Instance A & B -> locks out & invalidates token
-  const confirmResults = await Promise.all(
-    Array.from({ length: 8 }, (_, i) => {
-      const svc = i % 2 === 0 ? resetA : resetB;
-      return svc
-        .confirmReset({
-          email: 'owner@prodrivers.ng',
-          code: '0000-0000-0000-0000',
-          newPassword: 'UpdatedPassword!9',
-          clientIp: `198.51.100.${i + 50}`,
-        })
-        .catch((err: unknown) => err);
-    })
-  );
-  assert.ok(confirmResults.some((err) => err instanceof RateLimitError && err.statusCode === 429));
-  assert.notEqual(repo.tokens[0].usedAt, null);
-
-  // Cold-start Instance C still rejects even the real code while locked
-  const coldStartResetC = new PasswordResetService({
-    repo,
-    mailer,
-    hashPasswordFn: hashPassword,
-    limiter: createPostgresRateLimiter({
-      executor: pgExecutor,
-      keyPrefix: 'auth:pwreset',
-      nowFn: () => fakeNow,
-    }),
-    nowFn: () => fakeNow,
-  });
-  await assert.rejects(
-    () =>
-      coldStartResetC.confirmReset({
-        email: 'owner@prodrivers.ng',
-        code: realCode,
-        newPassword: 'UpdatedPassword!9',
-        clientIp: '198.51.100.200',
-      }),
-    (err: unknown) => err instanceof RateLimitError && err.statusCode === 429
-  );
 });
 
 test('HTTP integration: multi-instance registration and sensitive admin endpoints enforce shared PostgreSQL limits and fail closed', async () => {
@@ -773,12 +450,14 @@ test('Migration and source checks: PostgreSQL rate_limit_buckets exists and in-m
   assert.match(migrationSql, /key TEXT PRIMARY KEY/i);
   assert.match(migrationSql, /idx_rate_limit_buckets_expires_at/i);
 
-  const resetSrc = fs.readFileSync(
-    path.resolve(process.cwd(), 'src/server/password-reset.ts'),
+  const authServiceSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/server/services/auth.service.ts'),
     'utf8'
   );
-  assert.doesNotMatch(resetSrc, /new Map\s*</);
-  assert.doesNotMatch(resetSrc, /interface ThrottleBucket/);
+  assert.match(authServiceSrc, /adminBootstrapRateLimiter/);
+  assert.match(authServiceSrc, /partnerRoleRateLimiter/);
+  assert.match(authServiceSrc, /accountActionRateLimiter/);
+  assert.doesNotMatch(authServiceSrc, /new Map\s*</);
 
   const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
   const rateLimitMiddlewareSrc = fs.readFileSync(
@@ -789,9 +468,11 @@ test('Migration and source checks: PostgreSQL rate_limit_buckets exists and in-m
     path.resolve(process.cwd(), 'src/server/routes/admin.routes.ts'),
     'utf8'
   );
-  const combinedServerSrc = `${serverSrc}\n${rateLimitMiddlewareSrc}\n${routesSrc}`;
+  const combinedServerSrc = `${serverSrc}\n${rateLimitMiddlewareSrc}\n${routesSrc}\n${authServiceSrc}`;
   assert.doesNotMatch(combinedServerSrc, /new ResetRateLimiter/);
   assert.match(rateLimitMiddlewareSrc, /createPostgresRateLimiter/);
+  assert.match(rateLimitMiddlewareSrc, /adminBootstrapRateLimiter/);
+  assert.match(rateLimitMiddlewareSrc, /partnerRoleRateLimiter/);
   assert.match(routesSrc, /adminSensitiveRateLimit/);
   assert.match(routesSrc, /adminMutationRateLimit/);
   assert.match(routesSrc, /adminReadRateLimit/);

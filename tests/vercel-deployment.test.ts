@@ -58,27 +58,27 @@ test('2. api/index.ts exports the exact Express app instance from server.ts with
 test('3. Serverless cold start validates production auth config and fails closed when misconfigured', () => {
   assert.throws(
     () => initServerlessApp({ NODE_ENV: 'production' }),
-    /AUTH_SESSION_SECRET must be set to at least 32 characters/
+    /BETTER_AUTH_SECRET must be set to at least 32 characters/
   );
   assert.throws(
     () =>
       initServerlessApp({
         VERCEL_ENV: 'production',
-        AUTH_SESSION_SECRET: 'too-short-secret',
+        BETTER_AUTH_SECRET: 'too-short-secret',
       }),
-    /AUTH_SESSION_SECRET must be set to at least 32 characters/
+    /BETTER_AUTH_SECRET must be set to at least 32 characters/
   );
 
   const returnedApp = initServerlessApp({
     NODE_ENV: 'production',
     VERCEL_ENV: 'production',
-    AUTH_SESSION_SECRET: 'vercel_prod_session_secret_with_at_least_32_chars',
+    BETTER_AUTH_SECRET: 'vercel_prod_session_secret_with_at_least_32_chars',
   });
   assert.equal(returnedApp, app);
 
   const tsxBin = path.resolve(process.cwd(), 'node_modules/.bin/tsx');
 
-  // Subprocess cold start without AUTH_SESSION_SECRET in Vercel production must fail closed
+  // Subprocess cold start without BETTER_AUTH_SECRET in Vercel production must fail closed
   assert.throws(
     () =>
       execFileSync(
@@ -91,18 +91,18 @@ test('3. Serverless cold start validates production auth config and fails closed
             VERCEL: '1',
             VERCEL_ENV: 'production',
             NODE_ENV: 'production',
-            AUTH_SESSION_SECRET: '',
+            BETTER_AUTH_SECRET: '',
           },
           stdio: 'pipe',
         }
       ),
     (err: unknown) => {
       const stderr = String((err as { stderr?: Buffer })?.stderr || '');
-      return stderr.includes('AUTH_SESSION_SECRET');
+      return stderr.includes('BETTER_AUTH_SECRET');
     }
   );
 
-  // Subprocess cold start with valid AUTH_SESSION_SECRET succeeds cleanly and exits immediately (no app.listen)
+  // Subprocess cold start with valid BETTER_AUTH_SECRET succeeds cleanly and exits immediately (no app.listen)
   const stdout = execFileSync(
     tsxBin,
     [
@@ -116,7 +116,7 @@ test('3. Serverless cold start validates production auth config and fails closed
         VERCEL: '1',
         VERCEL_ENV: 'production',
         NODE_ENV: 'production',
-        AUTH_SESSION_SECRET: 'vercel_prod_session_secret_with_at_least_32_chars',
+        BETTER_AUTH_SECRET: 'vercel_prod_session_secret_with_at_least_32_chars',
       },
       encoding: 'utf8',
       stdio: 'pipe',
@@ -166,18 +166,20 @@ test('5. Exported serverless app serves existing /api/* routes cleanly', async (
       service: 'prodrivers-api',
     });
 
-    const regAdminRes = await fetch(`${baseUrl}/api/auth/register`, {
+    const regAdminRes = await fetch(`${baseUrl}/api/auth/sign-up/email`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         email: 'unprivileged@example.com',
         password: 'StrongPassword!123',
-        confirmPassword: 'StrongPassword!123',
-        fullName: 'Normal User',
+        name: 'Normal User',
         role: 'ADMIN',
       }),
     });
     assert.equal(regAdminRes.status, 403);
+
+    const accountMeRes = await fetch(`${baseUrl}/api/account/me`);
+    assert.equal(accountMeRes.status, 401);
 
     const bookingRes = await fetch(`${baseUrl}/api/bookings`, {
       method: 'POST',

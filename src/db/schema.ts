@@ -14,11 +14,10 @@ import {
 
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
-  uid: text('uid').notNull().unique(),
   email: text('email').notNull().unique(),
+  emailVerified: boolean('email_verified').notNull().default(false),
   fullName: text('full_name').notNull(),
   phone: text('phone'),
-  passwordHash: text('password_hash'),
   role: text('role').notNull().default('CUSTOMER'), // CUSTOMER | DRIVER | VEHICLE_OWNER | ADMIN
   avatarUrl: text('avatar_url'),
   defaultPickupLocation: text('default_pickup_location'),
@@ -34,30 +33,71 @@ export const users = pgTable('users', {
   isActive: boolean('is_active').notNull().default(true),
   isDemo: boolean('is_demo').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at')
+    .defaultNow()
+    .$onUpdate(() => new Date())
+    .notNull(),
 });
 
-export const passwordResetTokens = pgTable(
-  'password_reset_tokens',
+export const session = pgTable(
+  'session',
   {
     id: serial('id').primaryKey(),
-    userId: integer('user_id')
-      .references(() => users.id, { onDelete: 'cascade' })
-      .notNull(),
-    tokenHash: text('token_hash').notNull(),
-    attemptCount: integer('attempt_count').notNull().default(0),
     expiresAt: timestamp('expires_at').notNull(),
-    usedAt: timestamp('used_at'),
+    token: text('token').notNull().unique(),
     createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at')
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull(),
+    ipAddress: text('ip_address'),
+    userAgent: text('user_agent'),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
   },
-  (table) => [
-    index('idx_password_reset_tokens_user_created').on(table.userId, table.createdAt),
-    index('idx_password_reset_tokens_user_hash').on(table.userId, table.tokenHash),
-    index('idx_password_reset_tokens_expires_at').on(table.expiresAt),
-    check(
-      'chk_password_reset_tokens_attempt_count_non_negative',
-      sql`${table.attemptCount} >= 0`
-    ),
-  ]
+  (table) => [index('idx_session_user_id').on(table.userId)]
+);
+
+export const account = pgTable(
+  'account',
+  {
+    id: serial('id').primaryKey(),
+    accountId: text('account_id').notNull(),
+    providerId: text('provider_id').notNull(),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    accessToken: text('access_token'),
+    refreshToken: text('refresh_token'),
+    idToken: text('id_token'),
+    accessTokenExpiresAt: timestamp('access_token_expires_at'),
+    refreshTokenExpiresAt: timestamp('refresh_token_expires_at'),
+    scope: text('scope'),
+    password: text('password'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at')
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull(),
+  },
+  (table) => [index('idx_account_user_id').on(table.userId)]
+);
+
+export const verification = pgTable(
+  'verification',
+  {
+    id: serial('id').primaryKey(),
+    identifier: text('identifier').notNull(),
+    value: text('value').notNull(),
+    expiresAt: timestamp('expires_at').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at')
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull(),
+  },
+  (table) => [index('idx_verification_identifier').on(table.identifier)]
 );
 
 export const rateLimitBuckets = pgTable(
@@ -73,33 +113,6 @@ export const rateLimitBuckets = pgTable(
   (table) => [
     index('idx_rate_limit_buckets_expires_at').on(table.expiresAt),
     check('chk_rate_limit_buckets_hits_non_negative', sql`${table.hits} >= 0`),
-  ]
-);
-
-export const userSessions = pgTable(
-  'user_sessions',
-  {
-    id: serial('id').primaryKey(),
-    sessionId: text('session_id').notNull().unique(),
-    userId: integer('user_id')
-      .references(() => users.id, { onDelete: 'cascade' })
-      .notNull(),
-    tokenHash: text('token_hash').notNull().unique(),
-    authMethod: text('auth_method').notNull().default('PASSWORD'),
-    userAgent: text('user_agent'),
-    ipAddress: text('ip_address'),
-    expiresAt: timestamp('expires_at').notNull(),
-    idleExpiresAt: timestamp('idle_expires_at').notNull(),
-    rotatedFromId: integer('rotated_from_id'),
-    graceUntil: timestamp('grace_until'),
-    revokedAt: timestamp('revoked_at'),
-    revokedReason: text('revoked_reason'),
-    lastSeenAt: timestamp('last_seen_at').defaultNow().notNull(),
-    createdAt: timestamp('created_at').defaultNow().notNull(),
-  },
-  (table) => [
-    index('idx_user_sessions_user_id').on(table.userId),
-    index('idx_user_sessions_expires_at').on(table.expiresAt),
   ]
 );
 
@@ -465,8 +478,24 @@ export const usersRelations = relations(users, ({ one, many }) => ({
     fields: [users.id],
     references: [vehicleOwners.userId],
   }),
+  sessions: many(session),
+  accounts: many(account),
   bookings: many(bookings),
   notifications: many(notifications),
+}));
+
+export const sessionRelations = relations(session, ({ one }) => ({
+  user: one(users, {
+    fields: [session.userId],
+    references: [users.id],
+  }),
+}));
+
+export const accountRelations = relations(account, ({ one }) => ({
+  user: one(users, {
+    fields: [account.userId],
+    references: [users.id],
+  }),
 }));
 
 export const driverProfilesRelations = relations(driverProfiles, ({ one, many }) => ({

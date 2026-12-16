@@ -14,8 +14,9 @@ import {
   parseApprovedBootstrapEmails,
   verifyAdminBootstrapToken,
 } from './auth.ts';
-import type { SessionUserRow } from './sessions.ts';
 import { AUTH_ERROR_CODES, AuthAppError } from './auth-errors.ts';
+
+export type SessionUserRow = typeof users.$inferSelect;
 
 export const ADMIN_BOOTSTRAP_DISABLED_KEY = 'admin_bootstrap_disabled';
 export const ADMIN_BOOTSTRAP_DISABLED_META_KEY = 'admin_bootstrap_disabled_meta';

@@ -1,6 +1,6 @@
 import type { Express } from 'express';
+import { getBetterAuthCookieName } from '../auth.ts';
 import { getBackendUrl } from '../config/env.ts';
-import { SESSION_COOKIE_NAME } from '../sessions.ts';
 import {
   OPENAPI_COMPONENTS_SCHEMAS,
   ROUTE_CATALOG,
@@ -154,6 +154,7 @@ export function collectExpressRoutes(app: Express): DiscoveredRoute[] {
 }
 
 function inferTagFromPath(openApiPath: string): string {
+  if (openApiPath.startsWith('/api/account')) return 'Account';
   if (openApiPath.startsWith('/api/auth')) return 'Authentication';
   if (openApiPath.startsWith('/api/notifications')) return 'Notifications';
   if (openApiPath.startsWith('/api/drivers')) return 'Drivers';
@@ -247,12 +248,12 @@ export function generateOpenApiSpec(
       title: 'ProDriversNG API',
       version: '1.0.0',
       description:
-        'OpenAPI 3.0 specification generated automatically from the ProDriversNG Express routes.',
+        'OpenAPI 3.0 specification generated from the ProDriversNG Express routes. Authentication endpoints are served by Better Auth under /api/auth/*.',
     },
     servers,
     tags: [
       { name: 'System', description: 'Health checks and runtime config' },
-      { name: 'Authentication', description: 'Registration, login, session lifecycle, and password reset' },
+      { name: 'Account', description: 'Authenticated profile, partner onboarding, and admin provisioning' },
       { name: 'Notifications', description: 'In-app user notifications' },
       { name: 'Drivers', description: 'Public vetted driver search and profiles' },
       { name: 'Vehicles', description: 'Public fleet catalog and owner vehicle management' },
@@ -269,14 +270,8 @@ export function generateOpenApiSpec(
         cookieAuth: {
           type: 'apiKey',
           in: 'cookie',
-          name: SESSION_COOKIE_NAME,
-          description: 'HTTP-only server-backed ProDriversNG session cookie.',
-        },
-        bearerAuth: {
-          type: 'http',
-          scheme: 'bearer',
-          bearerFormat: 'JWT',
-          description: 'Firebase ID token or Bearer session token.',
+          name: getBetterAuthCookieName(),
+          description: 'HTTP-only Better Auth session cookie (better-auth.session_token or __Secure-better-auth.session_token in production).',
         },
         paystackSignature: {
           type: 'apiKey',

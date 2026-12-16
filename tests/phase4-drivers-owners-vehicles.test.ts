@@ -61,8 +61,8 @@ const VALID_PNG_DATA_URL = `data:image/png;base64,${Buffer.from([
 
 const sampleDriverUser: AuthUser = {
   id: 21,
-  uid: 'local_21',
   email: 'driver@example.com',
+  emailVerified: true,
   fullName: 'Tunde Bakare',
   phone: '+2348000000021',
   role: 'DRIVER',
@@ -80,8 +80,8 @@ const sampleDriverUser: AuthUser = {
 
 const sampleOwnerUser: AuthUser = {
   id: 31,
-  uid: 'local_31',
   email: 'owner@example.com',
+  emailVerified: true,
   fullName: 'Chidi Nwosu',
   phone: '+2348000000031',
   role: 'VEHICLE_OWNER',

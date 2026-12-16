@@ -27,10 +27,10 @@ ProDrivers is a full-stack mobility marketplace connecting customers with LASDRI
 | Layer | Technology | Entry / Key Files |
 | --- | --- | --- |
 | **Frontend** | React 19, TypeScript, Tailwind CSS v4, React Router v7, Lucide Icons | `src/App.tsx`, `src/context/AuthContext.tsx`, `src/lib/api.ts` |
-| **Backend API** | Express 4 (Node.js ESM TypeScript via Node 22+ / `tsx`) | `server.ts`, `src/server/auth.ts`, `src/server/bookings.ts`, `src/server/password-reset.ts`, `src/server/identity-docs.ts`, `src/server/payment-lifecycle.ts` |
-| **Database & ORM** | Cloud SQL (PostgreSQL) via `pg` Pool + Drizzle ORM / Drizzle Kit | `src/db/index.ts`, `src/db/schema.ts`, `src/db/drizzle.config.ts`, `src/server/payment-repository.ts` |
-| **Authentication** | Firebase Auth (Google Sign-In) + `scrypt` / HMAC-SHA256 email sessions | `src/lib/firebase.ts`, `src/lib/firebase-admin.ts`, `src/server/mailer.ts`, `firebase-applet-config.json` |
-| **Payments & Refunds** | Paystack REST API (`/transaction/*`, `/refund`) + HMAC-SHA512 webhook | `src/server/paystack.ts`, `src/server/payment-lifecycle.ts`, `server.ts` (`/api/payments/*`) |
+| **Backend API** | Express 4 (Node.js ESM TypeScript via `tsx`) | `server.ts`, `src/server/app.ts`, `src/server/better-auth.ts`, `src/server/auth.ts`, `src/server/routes/account.routes.ts` |
+| **Database & ORM** | Neon PostgreSQL via `pg` Pool + Drizzle ORM / Drizzle Kit | `src/db/index.ts`, `src/db/schema.ts`, `src/db/drizzle.config.ts`, `src/server/payment-repository.ts` |
+| **Authentication** | Better Auth (`better-auth`) Email/Password & Google OAuth + HTTP-only Cookies | `src/lib/auth-client.ts`, `src/server/better-auth.ts`, `src/server/mailer.ts` |
+| **Payments & Refunds** | Paystack REST API (`/transaction/*`, `/refund`) + HMAC-SHA512 webhook | `src/server/paystack.ts`, `src/server/payment-lifecycle.ts`, `src/server/routes/payment.routes.ts` |
 | **Static Assets & Maps** | Vite 8 bundle + `vite.config.ts` `src/assets` copy + Google Maps Embed | `vite.config.ts`, `/api/config` |
 
 ### Key Frontend Routes
@@ -54,80 +54,70 @@ All configuration variables referenced in `server.ts`, `src/db/index.ts`, `src/d
 | Variable | Scope | Required in Prod? | Default / Fallback | Sensitivity | Purpose & Operational Notes |
 | --- | --- | --- | --- | --- | --- |
 | `PORT` | Server | Optional | `3000` | Public | TCP port Express binds on (`0.0.0.0:PORT`). |
-| `NODE_ENV` | Server | **Yes** (`production`) | `undefined` (dev mode) | Public | In non-production, Express mounts Vite dev middleware. In `production`, Express serves static files from `dist/`. |
-| `APP_URL` | Server | **Yes** | `${req.protocol}://${req.get('host')}` | Public | Canonical HTTPS base URL used to construct Paystack `callback_url` (`${APP_URL}/dashboard?verify_ref=...`). Behind reverse proxies without `trust proxy`, omitting `APP_URL` may generate `http://` or internal hostnames. |
-| `SQL_HOST` | Server & CLI | **Yes** | None (throws in Drizzle config) | Internal | PostgreSQL host / Cloud SQL private IP or Auth Proxy host (`127.0.0.1`). |
-| `SQL_DB_NAME` | Server & CLI | **Yes** | None | Internal | Target PostgreSQL database name. |
-| `SQL_USER` | Server | **Yes** | None | Secret | Least-privilege application runtime DB user used by `pg` `Pool` (`max: 10`, `connectionTimeoutMillis: 15000`). |
-| `SQL_PASSWORD` | Server | **Yes** | None | Secret | Password for `SQL_USER`. |
-| `SQL_ADMIN_USER` | Migration CLI | Migrations only | None | Secret | Privileged DDL user required exclusively by `src/db/drizzle.config.ts` (`drizzle-kit push` / `migrate`). Never use for runtime app traffic. |
-| `SQL_ADMIN_PASSWORD` | Migration CLI | Migrations only | None | Secret | Password for `SQL_ADMIN_USER`. |
-| `AUTH_SESSION_SECRET` | Server | **Critical (Yes, >= 32 chars)** | Ephemeral dev-only secret (non-prod only) | Secret | HMAC-SHA256 signing key for `pd.*` email/password bearer tokens (`src/server/auth.ts`). **In `NODE_ENV=production`, `validateProductionAuthConfig()` fails startup immediately if unset or shorter than 32 characters.** |
-| `ADMIN_EMAILS` | Server | Optional | `""` | Internal | Comma-separated allowlist of email addresses granted `ADMIN` role automatically when authenticated with `email_verified: true`. Replaces legacy hardcoded admin emails. |
-| `ADMIN_BOOTSTRAP_TOKEN` | Server | Optional | `""` | Secret | Minimum 24-character token verified via SHA-256 `crypto.timingSafeEqual` by `POST /api/auth/admin-bootstrap` to promote an authenticated account to `ADMIN`. |
-| `SEED_ADMIN_EMAIL` | Seed CLI | Optional (non-prod only) | `admin@demo.prodrivers.ng` | Internal | Demo-only admin email (`@demo.prodrivers.ng` or `.demo.ng`) inserted only when explicitly running `seed:development` or opted-in `seed:preview`. |
-| `VERCEL_ENV` | Server / Seed CLI | Platform-set on Vercel | `undefined` | Public | Vercel deployment environment (`production`, `preview`, `development`). Demo seeding refuses `production` and requires opt-in for `preview`. |
+| `NODE_ENV` | Server | **Yes** (`production`) | `undefined` (dev mode) | Public | In non-production, Express mounts Vite dev middleware. In `production`, Express serves API routes (and static files when `dist/` is built). |
+| `FRONTEND_URL` | Server | **Yes** | `APP_URL` | Public | Canonical Vercel frontend origin (`https://pro-driversng.vercel.app`) for CORS, Better Auth `trustedOrigins`, and Paystack checkout callbacks. |
+| `CORS_ALLOWED_ORIGINS` | Server | **Yes** | `FRONTEND_URL` | Public | Comma-separated allowed browser origins (`https://pro-driversng.vercel.app`). |
+| `APP_URL` / `BACKEND_URL` | Server | **Yes** | `https://prodriversng-api.onrender.com` | Public | Canonical Render backend API origin. |
+| `VITE_API_BASE_URL` | Frontend (Vercel) | **Yes** (cross-origin) | `""` (same-origin dev) | Public | Build-time Vite env var pointing frontend requests & Better Auth client to `https://prodriversng-api.onrender.com`. |
+| `DATABASE_URL` | Server & CLI | **Yes** | `SQL_HOST` fallback | Secret | Neon PostgreSQL connection string (`postgresql://...?sslmode=require`). |
+| `PG_SSL` | Server & CLI | Optional | Auto-detected | Public | Optional SSL override (`require`, `no-verify`, or `false`). |
+| `BETTER_AUTH_SECRET` | Server | **Critical (Yes, >= 32 chars)** | Ephemeral dev secret | Secret | Signing & encryption key for Better Auth session cookies and OAuth state (`src/server/better-auth.ts`). **Startup fails in `NODE_ENV=production` if unset or < 32 chars.** |
+| `BETTER_AUTH_URL` | Server | **Yes** | `BACKEND_URL` | Public | Canonical backend URL for Better Auth OAuth callbacks (`https://prodriversng-api.onrender.com`). |
+| `GOOGLE_CLIENT_ID` | Server | **Yes** (for Google Sign-In) | `""` | Public | Google OAuth 2.0 client ID. Redirect URI: `<BETTER_AUTH_URL>/api/auth/callback/google`. |
+| `GOOGLE_CLIENT_SECRET` | Server | **Yes** (for Google Sign-In) | `""` | Secret | Google OAuth 2.0 client secret. |
+| `ADMIN_EMAILS` | Server | Optional | `""` | Internal | Comma-separated allowlist of verified email addresses granted `ADMIN` role automatically. Replaces legacy hardcoded admin emails. |
+| `ADMIN_BOOTSTRAP_ENABLED` | Server | Optional | `true` (until used) | Internal | Set to `"false"` to hard-disable `POST /api/account/admin-bootstrap`. |
+| `ADMIN_BOOTSTRAP_EMAILS` | Server | Optional | `ADMIN_EMAILS` | Internal | Approved email allowlist permitted to run `POST /api/account/admin-bootstrap`. |
+| `ADMIN_BOOTSTRAP_TOKEN` | Server | Optional | `""` | Secret | Minimum 32-character token verified via SHA-256 `crypto.timingSafeEqual` by `POST /api/account/admin-bootstrap`. |
+| `SEED_ADMIN_EMAIL` | Seed CLI | Optional (non-prod only) | `admin@demo.prodrivers.ng` | Internal | Demo-only admin email (`@demo.prodrivers.ng` or `.demo.ng`) inserted only by `seed:development` / opted-in `seed:preview`. |
+| `VERCEL_ENV` | Server / Seed CLI | Platform-set on Vercel | `undefined` | Public | Vercel deployment environment (`production`, `preview`, `development`). |
 | `ALLOW_PREVIEW_DEMO_SEED` | Seed CLI | Optional (Preview only) | `""` | Internal | Must be `"true"` to permit `npm run seed:preview` when `VERCEL_ENV=preview`. |
-| `SEED_TARGET_DB_NAME` | Seed CLI | Required for preview/remote | `""` | Internal | Must exactly match `SQL_DB_NAME` when seeding preview or non-local databases; production/live DB names are rejected. |
-| `PAYSTACK_SECRET_KEY` | Server | **Yes** (Required in `production`) | Unset (Dev-only `SANDBOX_UNCONFIGURED`) | Secret | Paystack secret key (`sk_live_...` or `sk_test_...`). Used for `/transaction/initialize`, `/transaction/verify`, `/refund`, and HMAC-SHA512 webhook verification. **Sandbox mode is disabled in `NODE_ENV=production` and whenever `PAYSTACK_SECRET_KEY` is set** (missing key in production returns `503`). |
+| `SEED_TARGET_DB_NAME` | Seed CLI | Required for preview/remote | `""` | Internal | Must match target DB name when seeding preview or non-local databases. |
+| `PAYSTACK_SECRET_KEY` | Server | **Yes** (Required in `production`) | Unset (Dev-only `SANDBOX_UNCONFIGURED`) | Secret | Paystack secret key (`sk_live_...` or `sk_test_...`). |
 | `PAYSTACK_PUBLIC_KEY` | Server -> Client | Optional | `""` | Public | Exposed via `GET /api/config` (`paystackPublicKey`). |
 | `EMAIL_FROM` | Server | Recommended | `no-reply@prodrivers.ng` | Public | Sender address used for outbound password reset emails (`src/server/mailer.ts`). |
-| `RESEND_API_KEY` | Server | **Yes** (or Webhook/SMTP) | Unset | Secret | Resend HTTPS API key for password reset email delivery (`https://api.resend.com/emails`). Reset codes are never returned in HTTP responses. |
-| `EMAIL_WEBHOOK_URL` | Server | Alternative to Resend/SMTP | Unset | Internal | Outbound HTTPS webhook endpoint for delivering password reset emails (`type: "password_reset"`). Paired with optional Bearer `EMAIL_WEBHOOK_TOKEN`. |
+| `RESEND_API_KEY` | Server | **Yes** (or Webhook/SMTP) | Unset | Secret | Resend HTTPS API key for password reset email delivery (`https://api.resend.com/emails`). |
+| `EMAIL_WEBHOOK_URL` | Server | Alternative to Resend/SMTP | Unset | Internal | Outbound HTTPS webhook endpoint for delivering password reset emails (`type: "password_reset"`). |
 | `EMAIL_WEBHOOK_TOKEN` | Server | Optional | Unset | Secret | Bearer token sent in `Authorization` header when `EMAIL_WEBHOOK_URL` is configured. |
-| `SMTP_HOST` | Server | Alternative to Resend/Webhook | Unset | Internal | SMTP server hostname for `STARTTLS`/TLS password reset delivery (`SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`). |
-| `SMTP_PORT` | Server | Optional | `587` | Public | SMTP port (`465` enables implicit TLS; `587` upgrades via `STARTTLS` when advertised). |
-| `SMTP_SECURE` | Server | Optional | `false` (`true` on port `465`) | Public | Set `true` for implicit TLS SMTP connections. |
-| `SMTP_USER` / `SMTP_PASS` | Server | Optional | Unset | Secret | SMTP `AUTH LOGIN` credentials when using authenticated SMTP relays. |
-| `VITE_GOOGLE_MAPS_API_KEY` | Client / Server | Optional | `""` | Public (HTTP-referrer restricted) | Embedded by Vite (`import.meta.env`) and checked by `GET /api/config` (`mapsApiKeyConfigured`) for Lagos route/pickup map embeds. Restrict by HTTP referrer in Google Cloud Console. |
-| `GEMINI_API_KEY` | Server | Optional | Unset | Secret | Declared in `.env.example` for optional AI integrations; not required by core marketplace booking/payment paths. |
-
-### Static Client/Admin Config (`firebase-applet-config.json`)
-
-Firebase client initialization (`src/lib/firebase.ts`) and Firebase Admin JWT verification (`src/lib/firebase-admin.ts`) read `firebase-applet-config.json` (`projectId`, `apiKey`, `authDomain`, `appId`, `oAuthClientId`). `firebase-admin` initializes with `{ projectId }` only to verify Google/Firebase ID token signatures via Google public JWKs (no service-account private key file is needed for `verifyIdToken`).
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_SECURE` / `SMTP_USER` / `SMTP_PASS` | Server | Alternative to Resend/Webhook | `587` / `false` | Internal/Secret | SMTP relay settings for password reset delivery. |
+| `VITE_GOOGLE_MAPS_API_KEY` | Client / Server | Optional | `""` | Public (HTTP-referrer restricted) | Embedded by Vite for Lagos route/pickup map embeds. |
 
 ---
 
 ## 3. Authentication Architecture
 
-ProDrivers implements a **dual-provider bearer authentication architecture** managed in `src/context/AuthContext.tsx` (client) and `src/server/auth.ts` (server).
+ProDrivers implements **Better Auth (`better-auth`)** backed by **Neon PostgreSQL (Drizzle adapter)** in `src/server/better-auth.ts`, `src/server/auth.ts`, and `src/lib/auth-client.ts` (`better-auth/react`).
 
-### 3.1 Token Storage & Transport Security
+### 3.1 Session Cookies & Transport Security
 
-- **In-Memory Token Storage Only:** Bearer tokens are stored strictly in React/JS memory (`memoryTokenRef` for `pd.*` tokens, or live `firebaseUserRef.current.getIdToken()` for Firebase Google sessions). Tokens are **never** written to `localStorage`, `sessionStorage`, or non-HttpOnly cookies.
-- **Request Injection:** `src/lib/api.ts` retrieves the active token via `registerTokenGetter` and attaches `Authorization: Bearer <token>` on every API call.
-- **Resolution Precedence (`resolveAuthUserFromHeader`):**
-  1. If token starts with `pd.`, verify HMAC-SHA256 signature and 7-day expiry (`exp`), then query `users` by `id` (`sub`) and verify `isActive === true`.
-  2. Otherwise, verify token as a Firebase ID JWT via `adminAuth.verifyIdToken(token)` and upsert/load the user in PostgreSQL via `getOrCreateFirebaseUser`.
+- **HTTP-Only Cookie Sessions Only:** Better Auth issues database-backed session cookies (`better-auth.session_token` in local dev, `__Secure-better-auth.session_token` in production). Tokens are **never** stored in `localStorage` or `sessionStorage`.
+- **Cross-Origin Vercel ↔ Render Cookies:** Production sets `httpOnly: true`, `secure: true`, and `sameSite: 'none'` with strict CORS + `trustedOrigins` (`https://pro-driversng.vercel.app`, `https://prodriversng-api.onrender.com`). All browser requests in `src/lib/api.ts` and `authClient` include `credentials: 'include'`.
+- **Express Integration:** `toNodeHandler(auth)` is mounted at `/api/auth/*` **before** `express.json()` in `src/server/app.ts`.
 
-### 3.2 Authentication Flows
+### 3.2 Authentication & Account Flows
 
-#### Flow A: Email / Password (`pd.*` Session Tokens)
-1. **Registration (`POST /api/auth/register`)**:
-   - Validates email, full name (>=2 chars), password (>=8 chars), and self-selectable role (`CUSTOMER`, `DRIVER`, `VEHICLE_OWNER`; `ADMIN` cannot be self-assigned).
-   - Hashes password with `crypto.scryptSync(password, random16ByteSaltHex, 64)` stored as `<salt>:<derivedHex>`.
-   - Atomically creates `users` row (`uid = local_<uuid>`), role-specific profile (`driver_profiles` in `PENDING` verification, or `vehicle_owners`), and welcome `notifications` row.
-   - Issues a 7-day HMAC-SHA256 signed `pd.<base64urlPayload>.<signature>` token.
-2. **Sign-In (`POST /api/auth/login`)**:
-   - Verifies `scrypt` hash using `crypto.timingSafeEqual` and checks `user.isActive`.
-   - Returns `{ token, user }`.
+#### Flow A: Email / Password (`POST /api/auth/sign-up/email`, `POST /api/auth/sign-in/email`)
+1. **Registration (`POST /api/auth/sign-up/email`)**:
+   - Accepts `email`, `password` (>= 8 chars), `name`, and self-selectable `role` (`CUSTOMER`, `DRIVER`, `VEHICLE_OWNER`).
+   - `hooks.before` and `databaseHooks.user.create.before` explicitly reject `role: 'ADMIN'` with `403 FORBIDDEN`.
+   - `databaseHooks.user.create.after` automatically creates `driver_profiles` (`PENDING`) or `vehicle_owners` (`PENDING`) and a welcome notification.
+2. **Sign-In (`POST /api/auth/sign-in/email`) & Sign-Out (`POST /api/auth/sign-out`)**:
+   - Verified via Better Auth credential accounts (`account.providerId = 'credential'`).
+   - `databaseHooks.session.create.before` blocks deactivated (`isActive === false`) accounts and production demo-admin logins.
 
-#### Flow B: Google Sign-In (Firebase Auth -> PostgreSQL Sync)
-1. Client invokes `signInWithPopup(auth, googleAuthProvider)` with `googleLoginInFlightRef` guard to prevent `onAuthStateChanged` from firing a competing sync before role intent is sent.
-2. Client obtains Firebase ID token and calls `POST /api/auth/firebase-sync` (optionally passing `{ role: 'DRIVER' | 'VEHICLE_OWNER' }`).
-3. Server verifies the Firebase JWT via `adminAuth.verifyIdToken` -> `getOrCreateFirebaseUser`:
-   - Looks up existing account by `uid` first; if linking an existing account by email, requires `decodedToken.email_verified === true` (unverified emails fail with `EmailVerificationRequiredError`).
-   - **Administrator Provisioning:** No hardcoded admin email exists in source. A user is granted `ADMIN` only if (a) `email_verified === true` and their normalized email matches `ADMIN_EMAILS`, or (b) an authenticated session calls `POST /api/auth/admin-bootstrap` with a valid 24+ char `ADMIN_BOOTSTRAP_TOKEN` checked via `timingSafeEqual`.
-   - If `requestedRole` is `DRIVER` or `VEHICLE_OWNER` and the user is currently `CUSTOMER` without a partner profile, `/api/auth/firebase-sync` upgrades `users.role` and creates the partner record (`driver_profiles` and `vehicle_owners` both default to `verificationStatus = 'PENDING'`).
+#### Flow B: Google OAuth (`POST /api/auth/sign-in/social` -> `/api/auth/callback/google`)
+1. Client calls `authClient.signIn.social({ provider: 'google', callbackURL, errorCallbackURL })`.
+2. Google redirects back to `<BETTER_AUTH_URL>/api/auth/callback/google`, sets the HTTP-only session cookie, and redirects to `/onboarding` or the requested page.
+3. For partner onboarding via Google, `/onboarding?partnerRole=DRIVER|VEHICLE_OWNER` calls `POST /api/account/partner-role` to upgrade a `CUSTOMER` account and provision its partner record.
+4. **Administrator Provisioning:** No hardcoded admin email exists in source. A user is granted `ADMIN` only via verified `ADMIN_EMAILS` or single-use `POST /api/account/admin-bootstrap` with `ADMIN_BOOTSTRAP_TOKEN` + `ADMIN_BOOTSTRAP_EMAILS`.
 
 #### Flow C: Password Reset & Account Management
-- `POST /api/auth/password-reset/request` (`src/server/password-reset.ts`):
-  - Enforces sliding-window throttling unconditionally before database lookup (`12` requests / 15 min per IP; `4` requests / 60 min + 60s cooldown per email) returning `429` + `Retry-After` to prevent brute-force flooding or email enumeration.
-  - Generates a 64-bit (`XXXX-XXXX-XXXX-XXXX`) code, invalidates prior unused tokens, stores only its SHA-256 hash in `password_reset_tokens` (15-minute TTL), delivers the code exclusively through `EnvMailTransport` (`RESEND_API_KEY`, `EMAIL_WEBHOOK_URL`, or `SMTP_HOST`), and never returns reset codes in HTTP responses.
-- `POST /api/auth/password-reset/confirm`:
-  - Locks out after `5` incorrect code attempts per email (`429`, invalidating active unused tokens) or `15` failures per IP within 15 minutes.
-  - On valid match, transactionally updates `users.passwordHash` and marks tokens consumed (`usedAt`).
-- `POST /api/auth/me/deactivate` requires password confirmation (if `hasPassword`) and sets `users.isActive = false` (disallowed for `ADMIN`). Deactivated accounts fail `requireAuth` immediately with `401` or `403` on login.
+- **Forgot / Reset Password:** Better Auth `POST /api/auth/request-password-reset` and `POST /api/auth/reset-password` generate 15-minute reset tokens, revoke all active sessions on reset (`revokeSessionsOnPasswordReset: true`), and send reset links via `EnvMailTransport` (`RESEND_API_KEY`, `EMAIL_WEBHOOK_URL`, or `SMTP_HOST`).
+- **Account Routes (`/api/account/*`):**
+  - `GET /api/account/me` & `PATCH /api/account/me` — Read and update profile, pickup defaults, onboarding flag, and notification preferences.
+  - `POST /api/account/partner-role` — Upgrade a `CUSTOMER` to `DRIVER` or `VEHICLE_OWNER` (blocks `ADMIN`).
+  - `POST /api/account/set-password` — Set an initial credential password for Google OAuth accounts via `auth.api.setPassword`.
+  - `POST /api/account/deactivate` — Verifies current password (for credential accounts via `better-auth/crypto` `verifyPassword`), sets `isActive = false`, revokes all sessions, and clears session cookies (`ADMIN` accounts cannot self-deactivate).
 
 ### 3.3 Authorization, Partner Verification & Identity Document Guardrails
 
@@ -170,53 +160,42 @@ curl -s http://localhost:3000/api/config
 }
 ```
 
-### 4.2 Authentication
+### 4.2 Authentication & Account
 
-**Register (`POST /api/auth/register`)**
+**Register (`POST /api/auth/sign-up/email`)**
 ```bash
-curl -X POST http://localhost:3000/api/auth/register \
+curl -c cookies.txt -X POST http://localhost:3000/api/auth/sign-up/email \
   -H "Content-Type: application/json" \
   -d '{
     "email": "adaeze@example.ng",
     "password": "StrongPassword!2026",
-    "fullName": "Adaeze Okafor",
+    "name": "Adaeze Okafor",
     "phone": "+2348090001122",
     "role": "CUSTOMER"
   }'
 ```
-Response (`201 Created`):
+Response (`200 OK`, sets HTTP-only `better-auth.session_token` cookie):
 ```json
 {
-  "token": "pd.eyJzdWIiOjExLCJ1aWQiOiJsb2NhbF8uLi4ifQ...",
+  "token": "...",
   "user": {
-    "id": 11,
-    "uid": "local_9c1e...",
+    "id": "11",
     "email": "adaeze@example.ng",
-    "fullName": "Adaeze Okafor",
-    "phone": "+2348090001122",
+    "name": "Adaeze Okafor",
     "role": "CUSTOMER",
-    "avatarUrl": null,
-    "defaultPickupLocation": null,
-    "onboardingCompleted": false,
-    "notificationPrefs": {
-      "bookingAlerts": true,
-      "paymentAlerts": true,
-      "marketingEmails": false
-    },
-    "hasPassword": true,
-    "isActive": true
+    "emailVerified": false
   }
 }
 ```
 
-**Login (`POST /api/auth/login`)**
+**Sign-In (`POST /api/auth/sign-in/email`) & Account Hydration (`GET /api/account/me`)**
 ```bash
-curl -X POST http://localhost:3000/api/auth/login \
+curl -b cookies.txt -c cookies.txt -X POST http://localhost:3000/api/auth/sign-in/email \
   -H "Content-Type: application/json" \
   -d '{"email":"adaeze@example.ng","password":"StrongPassword!2026"}'
+
+curl -b cookies.txt http://localhost:3000/api/account/me
 ```
-Response (`200 OK`): `{ "token": "pd...", "user": { ... } }`  
-Error (`401 Unauthorized`): `{ "error": "Invalid email or password." }`
 
 ### 4.3 Discovery & Server-Side Quote
 
@@ -351,7 +330,7 @@ Response (`200 OK`):
 | Driver Document Scan | `GET /api/driver-documents/:id/file` | — | Streams authorized PNG/JPEG/WEBP/PDF binary (`ADMIN` or owning driver only; `no-store`, `nosniff`, `sandbox`) |
 | Owner Profile Update | `PATCH /api/owner/profile` | `{"companyName":"...","location":"...","contactPhone":"..."}` | Updates fleet partner profile |
 | Owner Accept/Reject | `POST /api/owner/bookings/:id/decision` | `{"decision":"ACCEPTED"}` | `ACCEPTED` (verified owner + conflict-checked) or `REJECTED` (`CANCELLED` unpaid / Paystack refund if paid) |
-| Admin Bootstrap | `POST /api/auth/admin-bootstrap` | `{"bootstrapToken":"<ADMIN_BOOTSTRAP_TOKEN>"}` | Elevates authenticated session when `ADMIN_BOOTSTRAP_TOKEN` (`>= 24` chars) matches |
+| Admin Bootstrap | `POST /api/account/admin-bootstrap` | `{"bootstrapToken":"<ADMIN_BOOTSTRAP_TOKEN>"}` | Elevates authenticated session when `ADMIN_BOOTSTRAP_TOKEN` (`>= 32` chars) matches |
 | Admin Verify Driver | `POST /api/admin/drivers/:id/verify` | `{"status":"VERIFIED"}` | Updates profile + marks driver docs `VERIFIED` |
 | Admin Verify Owner | `POST /api/admin/owners/:id/verify` | `{"status":"VERIFIED"}` | Updates fleet partner verification status (`VERIFIED` / `REJECTED` / `PENDING`) |
 | Admin Approve Vehicle | `POST /api/admin/vehicles/:id/approve` | `{"status":"APPROVED"}` | Requires `owner.verificationStatus === 'VERIFIED'` before publishing vehicle to `/api/cars` |
@@ -374,13 +353,13 @@ Response (`200 OK`):
 
 ## 5. Database Migration Workflow
 
-PostgreSQL schema is defined declaratively in `src/db/schema.ts` (15 tables: `users`, `password_reset_tokens`, `driver_profiles`, `driver_documents`, `vehicle_owners`, `vehicles`, `vehicle_images`, `availability_blocks`, `bookings`, `booking_status_logs`, `payments`, `transactions`, `reviews`, `notifications`, `platform_settings`).
+PostgreSQL schema is defined declaratively in `src/db/schema.ts` (including Better Auth `users`, `session`, `account`, and `verification` tables alongside marketplace, payment, booking, audit, and rate-limit tables).
 
 ### 5.1 Configuration (`src/db/drizzle.config.ts`)
 
-Drizzle Kit requires `SQL_HOST`, `SQL_DB_NAME`, `SQL_ADMIN_USER`, and `SQL_ADMIN_PASSWORD` (separate from runtime `SQL_USER` for least-privilege separation).
+Drizzle Kit uses `DATABASE_URL` (for Neon PostgreSQL) or `SQL_HOST`, `SQL_DB_NAME`, `SQL_ADMIN_USER`, and `SQL_ADMIN_PASSWORD` fallback.
 
-> **TLS Note:** `src/db/drizzle.config.ts` currently sets `ssl: false` for local/Cloud SQL Auth Proxy connections. If connecting directly over public/TLS-enforced Cloud SQL networks, configure SSL certificates/options in both `src/db/drizzle.config.ts` and `src/db/index.ts`.
+> **TLS Note:** Neon connection strings (`neon.tech` / `sslmode=require`) automatically enable TLS in `src/db/index.ts` and `src/db/apply-constraints.ts` (override via `PG_SSL`).
 
 ### 5.2 Development / Rapid Prototype Push
 
@@ -597,9 +576,9 @@ SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE(MAX(id), 1)) FROM 
 
 ### 9.1 Prerequisites
 
-- **Runtime:** Node.js **v22.x+** (verified on `v22.23.5`, which executes `server.ts` directly via native TypeScript stripping for `npm start`).
-- **Database:** Cloud SQL PostgreSQL reachable by app server via `SQL_HOST`.
-- **External Services:** Paystack Live merchant account + Firebase Auth project matching `firebase-applet-config.json`.
+- **Runtime:** Node.js **v22.x+** (`npm start` runs `NODE_ENV=production tsx server.ts`).
+- **Database:** Neon PostgreSQL reachable via `DATABASE_URL`.
+- **Frontend & Backend Split:** Vercel frontend (`https://pro-driversng.vercel.app`) + Render backend (`https://prodriversng-api.onrender.com`).
 
 ### 9.2 Step-by-Step Deployment
 
@@ -607,44 +586,37 @@ SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE(MAX(id), 1)) FROM 
    ```bash
    npm ci
    ```
-2. **Configure secrets & environment variables** (via Secret Manager / platform env, never committed `.env` files):
-   - Set `NODE_ENV=production`, `PORT=3000`, `APP_URL=https://prodrivers.ng` (your production HTTPS origin).
-   - Generate and persist a strong `AUTH_SESSION_SECRET`:
+2. **Configure secrets & environment variables** (Render backend & Vercel frontend, never committed `.env` files):
+   - Backend (Render): Set `NODE_ENV=production`, `RENDER=true`, `FRONTEND_URL=https://pro-driversng.vercel.app`, `CORS_ALLOWED_ORIGINS=https://pro-driversng.vercel.app`, `APP_URL=https://prodriversng-api.onrender.com`, `BETTER_AUTH_URL=https://prodriversng-api.onrender.com`, `DATABASE_URL=<neon-postgres-url>`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `PAYSTACK_SECRET_KEY`, `PAYSTACK_PUBLIC_KEY`.
+   - Generate and persist a strong `BETTER_AUTH_SECRET`:
      ```bash
      openssl rand -hex 32
      ```
-   - Set `SQL_HOST`, `SQL_DB_NAME`, `SQL_USER`, `SQL_PASSWORD`.
-   - Set `PAYSTACK_SECRET_KEY` (`sk_live_...`) and `PAYSTACK_PUBLIC_KEY` (`pk_live_...`).
-   - Optionally set `VITE_GOOGLE_MAPS_API_KEY` (must be exported at **build time** so Vite injects it into `dist/`).
-3. **Run database migrations:**
+   - Frontend (Vercel): Set `VITE_API_BASE_URL=https://prodriversng-api.onrender.com` and optional `VITE_GOOGLE_MAPS_API_KEY`.
+3. **Run database schema & concurrency constraints:**
    ```bash
-   npx drizzle-kit migrate --config=src/db/drizzle.config.ts
-   # Or for initial fresh schema setup:
-   # npx drizzle-kit push --config=src/db/drizzle.config.ts
+   npx drizzle-kit push --config=src/db/drizzle.config.ts
+   npm run db:constraints
    ```
 4. **Bootstrap initial admin & platform settings (clean production DBs):**
-   - Automatic demo seeding is completely removed from the server. Insert your initial `platform_settings` (`commission_rate_pct`) if needed (runtime defaults safely to `10`), and provision your real production `ADMIN` user via `ADMIN_EMAILS` (with verified Google Sign-In) or `POST /api/auth/admin-bootstrap` with `ADMIN_BOOTSTRAP_TOKEN`. Never run demo seed commands against production.
+   - Automatic demo seeding is completely removed from the server. Provision your production `ADMIN` user via `ADMIN_EMAILS` (with verified Google Sign-In) or `POST /api/account/admin-bootstrap` with `ADMIN_BOOTSTRAP_TOKEN`. Never run demo seed commands against production.
 5. **Run tests, type-check, and build frontend bundle:**
    ```bash
    npm test
    npm run lint
    npm run build
    ```
-   Verify `dist/index.html` and `dist/src/assets/images/` exist (`vite.config.ts` copies unbundled `src/assets` into `dist/src/assets`).
 6. **Start production server:**
    ```bash
    npm start
-   # Executes: NODE_ENV=production node server.ts
    ```
-   Run behind a TLS-terminating reverse proxy (Cloud Run, Nginx, or Load Balancer) forwarding port `443` -> `3000`.
 7. **Configure external dashboards:**
-   - **Paystack Dashboard -> Settings -> API Keys & Webhooks:** Set Webhook URL to `https://<APP_URL>/api/payments/webhook/paystack`.
-   - **Firebase Console -> Authentication -> Settings -> Authorized Domains:** Add your production domain (`prodrivers.ng` / Cloud Run hostname).
+   - **Paystack Dashboard -> Settings -> API Keys & Webhooks:** Set Webhook URL to `https://prodriversng-api.onrender.com/api/payments/webhook/paystack`.
+   - **Google Cloud Console -> APIs & Services -> Credentials (OAuth 2.0 Client):** Add Authorized JavaScript Origin `https://pro-driversng.vercel.app` and Authorized Redirect URI `https://prodriversng-api.onrender.com/api/auth/callback/google`.
 8. **Smoke tests:**
    ```bash
-   curl -fsS https://<APP_URL>/api/health
-   curl -fsS https://<APP_URL>/api/config
-   # Confirm paystackConfigured: true and expected commissionRatePct
+   curl -fsS https://prodriversng-api.onrender.com/api/health
+   curl -fsS https://prodriversng-api.onrender.com/api/config
    ```
 
 ---
@@ -693,45 +665,33 @@ SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE(MAX(id), 1)) FROM 
 
 ---
 
-### Runbook IR-2: Mass `401 Authentication required` Errors for Email/Password Users
+### Runbook IR-2: Mass `401 Authentication required` Errors
 
-- **Symptoms:** All email/password (`pd.*`) users suddenly logged out or getting `401` on `/api/auth/me` after deployment, restart, or autoscaling.
-- **Root Cause:** `AUTH_SESSION_SECRET` was omitted from env vars (`src/server/auth.ts` fell back to `crypto.randomBytes(32).toString('hex')` per process) or rotated without warning.
+- **Symptoms:** Users suddenly logged out or getting `401` on `/api/account/me` after deployment, restart, or autoscaling.
+- **Root Cause:** `BETTER_AUTH_SECRET` was omitted from env vars or rotated across server instances.
 - **Remediation:**
-  1. Immediately configure a single fixed `AUTH_SESSION_SECRET` across all server instances/replicas and redeploy.
-  2. Notify active users to refresh and sign in again (Google Firebase users recover automatically on next `onAuthStateChanged` token refresh; email/password users re-authenticate once).
+  1. Immediately configure a single fixed `BETTER_AUTH_SECRET` across all Render server instances and redeploy.
+  2. Notify active users to refresh and sign in again.
 
 ---
 
 ### Runbook IR-3: Database Connection Failures / Pool Exhaustion
 
-- **Symptoms:** `/api/*` endpoints hang for ~15s and return `500`; server logs show `Unexpected error on idle SQL pool client` or connection timeout (`connectionTimeoutMillis: 15000`, `max: 10`).
+- **Symptoms:** `/api/*` endpoints hang for ~15s and return `500`; server logs show `Unexpected error on idle SQL pool client` or connection timeout.
 - **Triage:**
-  1. Check Cloud SQL instance CPU, memory, and active connections:
-     ```sql
-     SELECT state, count(*), wait_event_type
-     FROM pg_stat_activity
-     WHERE datname = current_database()
-     GROUP BY state, wait_event_type;
-     ```
-  2. Verify `SQL_HOST`, `SQL_USER`, `SQL_PASSWORD`, and Cloud SQL Auth Proxy / VPC connector health.
-  3. Identify stuck queries holding locks on `bookings` or `payments`:
-     ```sql
-     SELECT pid, now() - query_start AS duration, state, query
-     FROM pg_stat_activity
-     WHERE state <> 'idle' AND now() - query_start > interval '10 seconds';
-     ```
-- **Remediation:** Terminate runaway idle-in-transaction PIDs (`SELECT pg_terminate_backend(<pid>);`), restart unhealthy app instances, or scale Cloud SQL / connection pool capacity if legitimate concurrency exceeds `max: 10` per instance.
+  1. Check Neon database dashboard & active connections (`pg_stat_activity`).
+  2. Verify `DATABASE_URL` and `PG_SSL` configuration.
+  3. Identify stuck queries holding locks on `bookings` or `payments`.
+- **Remediation:** Terminate runaway idle-in-transaction PIDs (`SELECT pg_terminate_backend(<pid>);`), restart unhealthy app instances, or adjust pooler settings.
 
 ---
 
-### Runbook IR-4: Google Sign-In Fails (`auth/unauthorized-domain` or Token Verification Failed)
+### Runbook IR-4: Google OAuth Sign-In Fails (`redirect_uri_mismatch` or Untrusted Origin)
 
-- **Symptoms:** Google popup shows `This domain is not authorized` or `/api/auth/firebase-sync` returns `401`.
+- **Symptoms:** Google OAuth returns `redirect_uri_mismatch` or Better Auth redirects with `?authError=...`.
 - **Triage & Remediation:**
-  1. **Domain mismatch:** Add the active hostname to **Firebase Console -> Authentication -> Settings -> Authorized Domains**.
-  2. **Token verification mismatch:** Confirm `firebase-applet-config.json` `projectId` matches the Firebase project issuing client tokens, and verify outbound HTTPS access from the backend to Google's JWK endpoints (`googleapis.com`).
-  3. **Browser popup blocked:** Client displays a friendly message prompting user to enable popups or use email/password sign-in.
+  1. **Redirect URI mismatch:** Verify `BETTER_AUTH_URL=https://prodriversng-api.onrender.com` and confirm Google Cloud Console lists `https://prodriversng-api.onrender.com/api/auth/callback/google`.
+  2. **Origin / CORS mismatch:** Verify `FRONTEND_URL=https://pro-driversng.vercel.app` and `CORS_ALLOWED_ORIGINS=https://pro-driversng.vercel.app`.
 
 ---
 

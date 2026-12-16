@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowRight,
   Car,
@@ -54,6 +54,8 @@ export function OnboardingPage() {
   const { user, refreshUser } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedPartnerRole = searchParams.get('partnerRole');
 
   const [step, setStep] = useState(1);
   const [loading, setLoading] = useState(true);
@@ -109,12 +111,24 @@ export function OnboardingPage() {
     async function load() {
       setLoading(true);
       try {
+        if (
+          requestedPartnerRole === 'DRIVER' ||
+          requestedPartnerRole === 'VEHICLE_OWNER'
+        ) {
+          await apiRequest('/api/account/partner-role', {
+            method: 'POST',
+            body: JSON.stringify({ role: requestedPartnerRole }),
+          }).catch(() => undefined);
+          await refreshUser();
+          setSearchParams({}, { replace: true });
+        }
+
         const res = await apiRequest<{
           user: NonNullable<typeof user>;
           driverProfile: DriverProfile | null;
           driverDocsCount: number;
           ownerVehiclesCount: number;
-        }>('/api/auth/me');
+        }>('/api/account/me');
 
         setFullName(res.user.fullName);
         setPhone(res.user.phone || '+234 ');
@@ -159,7 +173,7 @@ export function OnboardingPage() {
       }
     }
     load();
-  }, [showToast]);
+  }, [requestedPartnerRole, refreshUser, setSearchParams, showToast]);
 
   const role = user?.role || 'CUSTOMER';
   const totalSteps = role === 'DRIVER' ? 3 : 2;
@@ -182,7 +196,7 @@ export function OnboardingPage() {
     setSaving(true);
     setError(null);
     try {
-      await apiRequest('/api/auth/me', {
+      await apiRequest('/api/account/me', {
         method: 'PATCH',
         body: JSON.stringify({ onboardingCompleted: true }),
       });
@@ -210,7 +224,7 @@ export function OnboardingPage() {
     setError(null);
     setSaving(true);
     try {
-      await apiRequest('/api/auth/me', {
+      await apiRequest('/api/account/me', {
         method: 'PATCH',
         body: JSON.stringify({
           fullName: fullName.trim(),
@@ -258,7 +272,7 @@ export function OnboardingPage() {
         }),
       });
       if (avatarUrl) {
-        await apiRequest('/api/auth/me', {
+        await apiRequest('/api/account/me', {
           method: 'PATCH',
           body: JSON.stringify({ avatarUrl }),
         });
@@ -371,7 +385,7 @@ export function OnboardingPage() {
     setError(null);
     setSaving(true);
     try {
-      await apiRequest('/api/auth/me', {
+      await apiRequest('/api/account/me', {
         method: 'PATCH',
         body: JSON.stringify({
           fullName: fullName.trim(),

@@ -46,6 +46,7 @@ export function LoginPage() {
   const resetSuccess = searchParams.get('reset') === 'success';
   const deactivatedNotice = searchParams.get('deactivated') === '1';
   const sessionExpiredParam = searchParams.get('session') === 'expired';
+  const authErrorParam = searchParams.get('authError');
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -54,7 +55,9 @@ export function LoginPage() {
   const [formError, setFormError] = useState<string | null>(
     sessionExpired || sessionExpiredParam
       ? 'Your session has expired. Please sign in again.'
-      : null
+      : authErrorParam
+        ? 'Google Sign-In could not be completed. Please try again or use your email and password.'
+        : null
   );
   const [success, setSuccess] = useState<string | null>(
     resetSuccess
@@ -146,10 +149,10 @@ export function LoginPage() {
     clearSessionExpired();
     setGoogleSubmitting(true);
     try {
-      const signedUser = await loginWithGoogle();
-      navigate(getPostAuthRoute(signedUser, redirectParam), {
-        replace: true,
-      });
+      await loginWithGoogle(
+        undefined,
+        redirectParam && redirectParam.startsWith('/') ? redirectParam : undefined
+      );
     } catch (err: unknown) {
       const normalized = normalizeAuthError(err, 'Google Sign-In failed.');
       setFormError(normalized.message);
@@ -161,7 +164,6 @@ export function LoginPage() {
           message: normalized.message,
         });
       }
-    } finally {
       setGoogleSubmitting(false);
     }
   }

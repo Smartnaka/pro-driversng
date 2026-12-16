@@ -7,18 +7,15 @@ import React, {
   useState,
 } from 'react';
 import {
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut as firebaseSignOut,
-  type User as FirebaseUser,
-} from 'firebase/auth';
-import {
   apiRequest,
   registerSessionExpiredHandler,
-  registerTokenGetter,
 } from '../lib/api';
-import { ApiError, normalizeAuthError } from '../lib/auth-errors';
-import { auth, googleAuthProvider } from '../lib/firebase';
+import { authClient } from '../lib/auth-client';
+import {
+  ApiError,
+  AUTH_ERROR_CODES,
+  normalizeAuthError,
+} from '../lib/auth-errors';
 import { useToast } from './ToastContext';
 
 export interface NotificationPrefs {
@@ -29,8 +26,8 @@ export interface NotificationPrefs {
 
 export interface AppUser {
   id: number;
-  uid: string;
   email: string;
+  emailVerified?: boolean;
   fullName: string;
   phone: string | null;
   role: 'CUSTOMER' | 'DRIVER' | 'VEHICLE_OWNER' | 'ADMIN';
@@ -47,7 +44,10 @@ interface AuthContextValue {
   loading: boolean;
   sessionExpired: boolean;
   clearSessionExpired: () => void;
-  loginWithGoogle: (requestedRole?: string) => Promise<AppUser>;
+  loginWithGoogle: (
+    requestedRole?: string,
+    redirectPath?: string
+  ) => Promise<void>;
   loginWithPassword: (email: string, password: string) => Promise<AppUser>;
   registerAccount: (payload: {
     email: string;
@@ -61,7 +61,6 @@ interface AuthContextValue {
     yearsExperience?: number;
   }) => Promise<AppUser>;
   refreshUser: () => Promise<void>;
-  rotateSession: () => Promise<void>;
   logout: () => Promise<void>;
   logoutAll: () => Promise<void>;
 }
@@ -86,7 +85,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState<boolean>(true);
   const [sessionExpired, setSessionExpired] = useState<boolean>(false);
 
-  const googleLoginInFlightRef = useRef<boolean>(false);
   const hadActiveSessionRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
 
@@ -95,7 +93,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    registerTokenGetter(null);
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -107,7 +104,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const wasActive = hadActiveSessionRef.current;
       hadActiveSessionRef.current = false;
       setUser(null);
-      void firebaseSignOut(auth).catch(() => undefined);
 
       if (wasActive) {
         setSessionExpired(true);
@@ -127,7 +123,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const refreshUser = useCallback(async () => {
     try {
-      const data = await apiRequest<{ user: AppUser }>('/api/auth/me');
+      const data = await apiRequest<{ user: AppUser }>('/api/account/me');
       if (!mountedRef.current) return;
       hadActiveSessionRef.current = true;
       setSessionExpired(false);
@@ -141,120 +137,77 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let cancelled = false;
-    let initialCookieChecked = false;
-    let initialMeSucceeded = false;
 
-    const hydrateFromServerSession = async (): Promise<boolean> => {
+    async function hydrate() {
       try {
-        const data = await apiRequest<{ user: AppUser }>('/api/auth/me');
-        if (cancelled) return false;
+        const data = await apiRequest<{ user: AppUser }>('/api/account/me');
+        if (cancelled) return;
         hadActiveSessionRef.current = true;
         setSessionExpired(false);
         setUser(data.user);
-        initialMeSucceeded = true;
-        return true;
       } catch {
-        if (!cancelled) {
-          hadActiveSessionRef.current = false;
-          setUser(null);
-        }
-        return false;
+        if (cancelled) return;
+        hadActiveSessionRef.current = false;
+        setUser(null);
       } finally {
-        initialCookieChecked = true;
-      }
-    };
-
-    const cookieCheckPromise = hydrateFromServerSession();
-
-    const unsubscribe = onAuthStateChanged(auth, async (fbUser: FirebaseUser | null) => {
-      if (cancelled) return;
-      if (googleLoginInFlightRef.current) {
-        setLoading(false);
-        return;
-      }
-
-      if (!initialCookieChecked) {
-        await cookieCheckPromise;
-      }
-      if (cancelled) return;
-
-      if (!initialMeSucceeded && fbUser) {
-        try {
-          const idToken = await fbUser.getIdToken();
-          const data = await apiRequest<{ user: AppUser }>(
-            '/api/auth/firebase-sync',
-            {
-              method: 'POST',
-              headers: { Authorization: `Bearer ${idToken}` },
-              body: JSON.stringify({}),
-            }
-          );
-          if (!cancelled) {
-            hadActiveSessionRef.current = true;
-            setSessionExpired(false);
-            setUser(data.user);
-          }
-        } catch {
-          if (!cancelled) {
-            hadActiveSessionRef.current = false;
-            setUser(null);
-          }
+        if (!cancelled) {
+          setLoading(false);
         }
       }
+    }
 
-      if (!cancelled) {
-        setLoading(false);
-      }
-    });
+    void hydrate();
 
     return () => {
       cancelled = true;
-      unsubscribe();
     };
   }, []);
 
-  const loginWithGoogle = useCallback(async (requestedRole?: string) => {
-    if (googleLoginInFlightRef.current) {
-      throw new ApiError({
-        status: 400,
-        code: 'VALIDATION_ERROR',
-        message: 'Google sign-in is already in progress.',
-      });
-    }
+  const loginWithGoogle = useCallback(
+    async (requestedRole?: string, redirectPath?: string) => {
+      const origin = window.location.origin;
+      const partnerRole =
+        requestedRole === 'DRIVER' || requestedRole === 'VEHICLE_OWNER'
+          ? requestedRole
+          : null;
 
-    googleLoginInFlightRef.current = true;
-    try {
-      const cred = await signInWithPopup(auth, googleAuthProvider);
-      const idToken = await cred.user.getIdToken();
-      const data = await apiRequest<{ user: AppUser }>('/api/auth/firebase-sync', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${idToken}` },
-        body: JSON.stringify({ role: requestedRole }),
+      let callbackURL = `${origin}/login`;
+      if (partnerRole) {
+        callbackURL = `${origin}/onboarding?partnerRole=${partnerRole}`;
+      } else if (redirectPath && redirectPath.startsWith('/')) {
+        callbackURL = `${origin}${redirectPath}`;
+      }
+
+      const errorCallbackURL = `${origin}/login?authError=google`;
+
+      const { error } = await authClient.signIn.social({
+        provider: 'google',
+        callbackURL,
+        errorCallbackURL,
       });
-      hadActiveSessionRef.current = true;
-      setSessionExpired(false);
-      setUser(data.user);
-      return data.user;
-    } catch (err) {
-      throw toApiError(err, 'Google Sign-In failed. Please try again.');
-    } finally {
-      googleLoginInFlightRef.current = false;
-    }
-  }, []);
+
+      if (error) {
+        throw toApiError(error, 'Google Sign-In failed. Please try again.');
+      }
+    },
+    []
+  );
 
   const loginWithPassword = useCallback(async (email: string, password: string) => {
-    const data = await apiRequest<{ user: AppUser }>(
-      '/api/auth/login',
-      {
-        method: 'POST',
-        body: JSON.stringify({ email, password }),
-      }
-    );
-    void firebaseSignOut(auth).catch(() => undefined);
+    const { error } = await authClient.signIn.email({
+      email: email.trim(),
+      password,
+    });
+
+    if (error) {
+      throw toApiError(error, 'The email or password you entered is incorrect.');
+    }
+
+    const me = await apiRequest<{ user: AppUser }>('/api/account/me');
     hadActiveSessionRef.current = true;
     setSessionExpired(false);
-    setUser(data.user);
-    return data.user;
+    setUser(me.user);
+    return me.user;
   }, []);
 
   const registerAccount = useCallback(
@@ -269,46 +222,76 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       companyName?: string;
       yearsExperience?: number;
     }) => {
-      const data = await apiRequest<{ user: AppUser }>(
-        '/api/auth/register',
-        {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        }
-      );
-      void firebaseSignOut(auth).catch(() => undefined);
+      if (
+        typeof payload.confirmPassword === 'string' &&
+        payload.password !== payload.confirmPassword
+      ) {
+        throw new ApiError({
+          status: 400,
+          code: AUTH_ERROR_CODES.PASSWORD_MISMATCH,
+          message: 'Passwords do not match.',
+          fieldErrors: { confirmPassword: 'Passwords do not match.' },
+        });
+      }
+
+      const { error } = await authClient.signUp.email({
+        email: payload.email.trim(),
+        password: payload.password,
+        name: payload.fullName.trim(),
+        phone: payload.phone?.trim() || undefined,
+        role: payload.role,
+      });
+
+      if (error) {
+        throw toApiError(
+          error,
+          'Unable to complete registration. Please try again.'
+        );
+      }
+
+      if (payload.role === 'DRIVER') {
+        await apiRequest('/api/driver/profile', {
+          method: 'PATCH',
+          body: JSON.stringify({
+            fullName: payload.fullName.trim(),
+            phone: payload.phone?.trim() || undefined,
+            location: payload.location || 'Victoria Island, Lagos',
+            yearsExperience: Math.max(1, Number(payload.yearsExperience) || 3),
+          }),
+        }).catch(() => undefined);
+      } else if (payload.role === 'VEHICLE_OWNER') {
+        await apiRequest('/api/owner/profile', {
+          method: 'PATCH',
+          body: JSON.stringify({
+            companyName: payload.companyName?.trim() || `${payload.fullName.trim()} Fleet`,
+            location: payload.location || 'Lagos',
+            contactPhone: payload.phone?.trim() || undefined,
+          }),
+        }).catch(() => undefined);
+      }
+
+      const me = await apiRequest<{ user: AppUser }>('/api/account/me');
       hadActiveSessionRef.current = true;
       setSessionExpired(false);
-      setUser(data.user);
-      return data.user;
+      setUser(me.user);
+      return me.user;
     },
     []
   );
-
-  const rotateSession = useCallback(async () => {
-    const data = await apiRequest<{ user: AppUser }>('/api/auth/session/rotate', {
-      method: 'POST',
-    });
-    if (!mountedRef.current) return;
-    hadActiveSessionRef.current = true;
-    setSessionExpired(false);
-    setUser(data.user);
-  }, []);
 
   const logout = useCallback(async () => {
     hadActiveSessionRef.current = false;
     setSessionExpired(false);
     setUser(null);
-    await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
-    await firebaseSignOut(auth).catch(() => undefined);
+    await authClient.signOut().catch(() => undefined);
   }, []);
 
   const logoutAll = useCallback(async () => {
     hadActiveSessionRef.current = false;
     setSessionExpired(false);
     setUser(null);
-    await apiRequest('/api/auth/logout-all', { method: 'POST' }).catch(() => undefined);
-    await firebaseSignOut(auth).catch(() => undefined);
+    await authClient.revokeSessions().catch(() => undefined);
+    await authClient.signOut().catch(() => undefined);
   }, []);
 
   return (
@@ -322,7 +305,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         loginWithPassword,
         registerAccount,
         refreshUser,
-        rotateSession,
         logout,
         logoutAll,
       }}

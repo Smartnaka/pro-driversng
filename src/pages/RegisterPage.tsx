@@ -162,8 +162,7 @@ export function RegisterPage() {
     setSuccess(null);
     setGoogleSubmitting(true);
     try {
-      const signed = await loginWithGoogle(role);
-      navigate(getPostAuthRoute(signed), { replace: true });
+      await loginWithGoogle(role);
     } catch (err: unknown) {
       const normalized = normalizeAuthError(err, 'Google Sign-Up failed.');
       setErrorCode(normalized.code);
@@ -176,7 +175,6 @@ export function RegisterPage() {
           message: normalized.message,
         });
       }
-    } finally {
       setGoogleSubmitting(false);
     }
   }

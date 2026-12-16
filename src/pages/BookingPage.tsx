@@ -668,14 +668,13 @@ export function BookingPage() {
                         setGoogleSignInError(null);
                         setGoogleSigningIn(true);
                         try {
-                          await loginWithGoogle();
+                          await loginWithGoogle(undefined, '/book');
                         } catch (err: unknown) {
                           const normalized = normalizeAuthError(
                             err,
                             'Google Sign-In failed.'
                           );
                           setGoogleSignInError(normalized.message);
-                        } finally {
                           setGoogleSigningIn(false);
                         }
                       }}

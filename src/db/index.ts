@@ -51,7 +51,9 @@ function buildPoolConfig(): PoolConfig {
     ssl = { rejectUnauthorized };
   } else if (
     databaseUrl &&
-    (/\.render\.com\b/i.test(databaseUrl) || /sslmode=require/i.test(databaseUrl))
+    (/\.render\.com\b/i.test(databaseUrl) ||
+      /\.neon\.tech\b/i.test(databaseUrl) ||
+      /sslmode=require/i.test(databaseUrl))
   ) {
     ssl = { rejectUnauthorized: false };
   }

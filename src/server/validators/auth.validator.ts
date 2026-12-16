@@ -10,20 +10,8 @@ import {
   isValidEmailFormat,
   normalizeEmailInput,
   validatePasswordStrength,
-  type AuthErrorCode,
   type AuthFieldErrors,
 } from '../auth-errors.ts';
-
-export interface ValidatedRegisterInput {
-  email: string;
-  password: string;
-  fullName: string;
-  phone: string | null;
-  role: 'CUSTOMER' | 'DRIVER' | 'VEHICLE_OWNER';
-  location: string;
-  companyName?: string;
-  yearsExperience: number;
-}
 
 export interface ValidatedProfileUpdateInput {
   fullName: string;
@@ -35,98 +23,30 @@ export interface ValidatedProfileUpdateInput {
   notificationPrefs: NotificationPrefs;
 }
 
-export function validateRegisterBody(body: unknown): ValidatedRegisterInput {
-  const {
-    email,
-    password,
-    confirmPassword,
-    fullName,
-    phone,
-    role = 'CUSTOMER',
-    location = 'Victoria Island, Lagos',
-    companyName,
-    yearsExperience = 5,
-  } = (body ?? {}) as Record<string, unknown>;
+export function validatePartnerRoleBody(body: unknown): 'DRIVER' | 'VEHICLE_OWNER' {
+  const rawRole =
+    typeof (body as Record<string, unknown> | undefined)?.role === 'string'
+      ? String((body as Record<string, unknown>).role).trim().toUpperCase()
+      : '';
 
-  const normalizedEmail = normalizeEmailInput(email);
-  const trimmedName = typeof fullName === 'string' ? fullName.trim() : '';
-  const trimmedPhone = typeof phone === 'string' ? phone.trim() : '';
-  const rawPassword = typeof password === 'string' ? password : '';
-  const fieldErrors: AuthFieldErrors = {};
-
-  if (trimmedName.length < 2) {
-    fieldErrors.fullName = 'Enter your full name (at least 2 characters).';
-  }
-  if (!isValidEmailFormat(normalizedEmail)) {
-    fieldErrors.email = 'Enter a valid email address.';
-  }
-  if (trimmedPhone && trimmedPhone.replace(/\D/g, '').length < 7) {
-    fieldErrors.phone = 'Enter a valid contact phone number.';
-  }
-  const pwStrength = validatePasswordStrength(rawPassword);
-  if (!pwStrength.valid) {
-    fieldErrors.password =
-      pwStrength.message || 'Password requirements not met.';
-  }
-  if (
-    typeof confirmPassword === 'string' &&
-    rawPassword !== confirmPassword
-  ) {
-    fieldErrors.confirmPassword = 'Passwords do not match.';
-  }
-
-  if (Object.keys(fieldErrors).length > 0) {
-    let code: AuthErrorCode = AUTH_ERROR_CODES.VALIDATION_ERROR;
-    let message = 'Please review the highlighted fields and try again.';
-    const keys = Object.keys(fieldErrors);
-    if (keys.length === 1) {
-      if (fieldErrors.email) {
-        code = AUTH_ERROR_CODES.INVALID_EMAIL;
-        message = fieldErrors.email;
-      } else if (fieldErrors.password) {
-        code = AUTH_ERROR_CODES.WEAK_PASSWORD;
-        message = fieldErrors.password;
-      } else if (fieldErrors.confirmPassword) {
-        code = AUTH_ERROR_CODES.PASSWORD_MISMATCH;
-        message = fieldErrors.confirmPassword;
-      } else {
-        message = fieldErrors[keys[0]];
-      }
-    }
-    throw new AuthAppError({
-      code,
-      message,
-      statusCode: 400,
-      fieldErrors,
-    });
-  }
-
-  if (typeof role === 'string' && role.trim().toUpperCase() === 'ADMIN') {
+  if (rawRole === 'ADMIN') {
     throw new AuthAppError({
       code: AUTH_ERROR_CODES.FORBIDDEN,
-      message:
-        'Administrator accounts cannot be created via public registration.',
+      message: 'Administrator privileges cannot be self-assigned.',
       statusCode: 403,
     });
   }
 
-  const allowedRoles = ['CUSTOMER', 'DRIVER', 'VEHICLE_OWNER'] as const;
-  const targetRole = allowedRoles.includes(
-    role as (typeof allowedRoles)[number]
-  )
-    ? (role as 'CUSTOMER' | 'DRIVER' | 'VEHICLE_OWNER')
-    : 'CUSTOMER';
+  if (rawRole !== 'DRIVER' && rawRole !== 'VEHICLE_OWNER') {
+    throw new AuthAppError({
+      code: AUTH_ERROR_CODES.VALIDATION_ERROR,
+      message: 'Select a valid partner role (DRIVER or VEHICLE_OWNER).',
+      statusCode: 400,
+      fieldErrors: { role: 'Partner role must be DRIVER or VEHICLE_OWNER.' },
+    });
+  }
 
-  return {
-    email: normalizedEmail,
-    password: rawPassword,
-    fullName: trimmedName,
-    phone: trimmedPhone || null,
-    role: targetRole,
-    location: typeof location === 'string' ? location : 'Victoria Island, Lagos',
-    companyName: typeof companyName === 'string' ? companyName : undefined,
-    yearsExperience: Number(yearsExperience) || 5,
-  };
+  return rawRole;
 }
 
 export function validateProfileUpdateBody(
@@ -236,12 +156,13 @@ export function validateProfileUpdateBody(
   };
 }
 
-export function validateChangePasswordBody(body: unknown): {
-  currentPassword: unknown;
+export function validateSetPasswordBody(body: unknown): {
   newPassword: string;
 } {
-  const { currentPassword, newPassword, confirmPassword } = (body ??
-    {}) as Record<string, unknown>;
+  const { newPassword, confirmPassword } = (body ?? {}) as Record<
+    string,
+    unknown
+  >;
 
   const pwStrength = validatePasswordStrength(newPassword);
   if (!pwStrength.valid) {
@@ -268,7 +189,6 @@ export function validateChangePasswordBody(body: unknown): {
   }
 
   return {
-    currentPassword,
     newPassword: newPassword as string,
   };
 }

@@ -4,6 +4,7 @@ import { Eye, EyeOff, Upload } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { apiRequest } from '../lib/api';
+import { authClient } from '../lib/auth-client';
 import {
   isValidEmail,
   normalizeAuthError,
@@ -124,7 +125,7 @@ export function AccountSettingsPanel() {
     setProfileFieldErrors({});
     setSavingProfile(true);
     try {
-      await apiRequest('/api/auth/me', {
+      await apiRequest('/api/account/me', {
         method: 'PATCH',
         body: JSON.stringify({
           fullName: fullName.trim(),
@@ -180,19 +181,33 @@ export function AccountSettingsPanel() {
     setPasswordFieldErrors({});
     setSavingPassword(true);
     try {
-      const res = await apiRequest<{ message: string }>('/api/auth/me/password', {
-        method: 'POST',
-        body: JSON.stringify({
-          currentPassword: currentPassword || undefined,
+      if (user?.hasPassword) {
+        const { error } = await authClient.changePassword({
+          currentPassword,
           newPassword,
-          confirmPassword,
-        }),
-      });
+          revokeOtherSessions: true,
+        });
+        if (error) {
+          throw error;
+        }
+        setPasswordMessage('Password updated successfully.');
+      } else {
+        const res = await apiRequest<{ message: string }>(
+          '/api/account/set-password',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              newPassword,
+              confirmPassword,
+            }),
+          }
+        );
+        setPasswordMessage(res.message);
+      }
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
       await refreshUser();
-      setPasswordMessage(res.message);
     } catch (err: unknown) {
       const normalized = normalizeAuthError(err, 'Password update failed.');
       setPasswordFieldErrors(normalized.fieldErrors);
@@ -225,7 +240,7 @@ export function AccountSettingsPanel() {
     setDeactivateFieldErrors({});
     setDeactivating(true);
     try {
-      await apiRequest('/api/auth/me/deactivate', {
+      await apiRequest('/api/account/deactivate', {
         method: 'POST',
         body: JSON.stringify({ password: deactivatePassword }),
       });

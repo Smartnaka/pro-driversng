@@ -7,17 +7,18 @@ import {
 
 export { ApiError } from './auth-errors';
 
-let tokenGetter: (() => Promise<string | null>) | null = null;
 let sessionExpiredHandler: ((err: ApiError) => void) | null = null;
 
 const CREDENTIAL_AUTH_PATHS = [
-  '/api/auth/login',
-  '/api/auth/register',
-  '/api/auth/logout',
-  '/api/auth/password-reset/request',
-  '/api/auth/password-reset/confirm',
-  '/api/auth/me/password',
-  '/api/auth/me/deactivate',
+  '/api/auth/sign-in/email',
+  '/api/auth/sign-up/email',
+  '/api/auth/sign-out',
+  '/api/auth/request-password-reset',
+  '/api/auth/reset-password',
+  '/api/auth/change-password',
+  '/api/account/me',
+  '/api/account/set-password',
+  '/api/account/deactivate',
 ];
 
 export function normalizeApiBaseUrl(rawUrl?: string | null): string {
@@ -53,10 +54,6 @@ export function resolveApiUrl(
   const normalizedPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
   const cleanBase = normalizeApiBaseUrl(baseUrl);
   return cleanBase ? `${cleanBase}${normalizedPath}` : normalizedPath;
-}
-
-export function registerTokenGetter(fn: (() => Promise<string | null>) | null) {
-  tokenGetter = fn;
 }
 
 export function registerSessionExpiredHandler(
@@ -124,13 +121,6 @@ export async function apiRequest<T>(
     headers.set('X-Requested-With', 'XMLHttpRequest');
   }
 
-  if (tokenGetter && !headers.has('Authorization')) {
-    const token = await tokenGetter();
-    if (token) {
-      headers.set('Authorization', `Bearer ${token}`);
-    }
-  }
-
   const targetUrl = resolveApiUrl(path);
   let res: Response;
   try {
@@ -168,12 +158,6 @@ export async function apiFetchBlob(
 ): Promise<{ blob: Blob; contentType: string }> {
   const headers = new Headers();
   headers.set('X-Requested-With', 'XMLHttpRequest');
-  if (tokenGetter) {
-    const token = await tokenGetter();
-    if (token) {
-      headers.set('Authorization', `Bearer ${token}`);
-    }
-  }
 
   const targetUrl = resolveApiUrl(path);
   let res: Response;

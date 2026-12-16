@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Link } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { Check, Eye, EyeOff } from 'lucide-react';
 import {
   AuthFieldError,
@@ -10,7 +10,7 @@ import {
 } from '../components/auth/AuthFormError';
 import { Button, Card, Input } from '../components/ui';
 import { useToast } from '../context/ToastContext';
-import { apiRequest } from '../lib/api';
+import { authClient } from '../lib/auth-client';
 import {
   AUTH_ERROR_CODES,
   checkPasswordRules,
@@ -22,20 +22,39 @@ import {
 
 export function ResetPasswordPage() {
   const { showToast } = useToast();
-  const [step, setStep] = useState<'REQUEST' | 'CONFIRM' | 'DONE'>('REQUEST');
+  const [searchParams] = useSearchParams();
+  const queryToken = searchParams.get('token')?.trim() || '';
+  const queryError = searchParams.get('error')?.trim() || '';
+
+  const [step, setStep] = useState<'REQUEST' | 'CONFIRM' | 'DONE'>(
+    queryToken ? 'CONFIRM' : 'REQUEST'
+  );
   const [email, setEmail] = useState('');
-  const [code, setCode] = useState('');
+  const [token, setToken] = useState(queryToken);
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<AuthFieldErrors>({});
-  const [formError, setFormError] = useState<string | null>(null);
-  const [errorCode, setErrorCode] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(
+    queryError
+      ? 'This password reset link is invalid or has expired. Request a new reset link below.'
+      : null
+  );
+  const [errorCode, setErrorCode] = useState<string | null>(
+    queryError ? AUTH_ERROR_CODES.INVALID_RESET_TOKEN : null
+  );
   const [loading, setLoading] = useState(false);
 
   const pwRules = checkPasswordRules(newPassword);
+
+  useEffect(() => {
+    if (queryToken) {
+      setToken(queryToken);
+      setStep('CONFIRM');
+    }
+  }, [queryToken]);
 
   function clearFieldError(field: string) {
     setFieldErrors((prev) => {
@@ -67,14 +86,16 @@ export function ResetPasswordPage() {
     setFieldErrors({});
     setLoading(true);
     try {
-      const res = await apiRequest<{ message: string }>(
-        '/api/auth/password-reset/request',
-        {
-          method: 'POST',
-          body: JSON.stringify({ email: email.trim() }),
-        }
+      const { error } = await authClient.requestPasswordReset({
+        email: email.trim(),
+        redirectTo: `${window.location.origin}/reset-password`,
+      });
+      if (error) {
+        throw error;
+      }
+      setMessage(
+        'If an account exists for that email address, password reset instructions have been sent.'
       );
-      setMessage(res.message);
       setStep('CONFIRM');
     } catch (err: unknown) {
       const normalized = normalizeAuthError(
@@ -105,8 +126,7 @@ export function ResetPasswordPage() {
     setErrorCode(null);
 
     const validationErrors = validateResetConfirmFields({
-      email,
-      code,
+      token,
       newPassword,
       confirmPassword,
     });
@@ -119,19 +139,16 @@ export function ResetPasswordPage() {
     setFieldErrors({});
     setLoading(true);
     try {
-      const res = await apiRequest<{ message: string }>(
-        '/api/auth/password-reset/confirm',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            email: email.trim(),
-            code: code.trim(),
-            newPassword,
-            confirmPassword,
-          }),
-        }
+      const { error } = await authClient.resetPassword({
+        newPassword,
+        token: token.trim(),
+      });
+      if (error) {
+        throw error;
+      }
+      setMessage(
+        'Your password has been updated and active sessions were refreshed. You can sign in now.'
       );
-      setMessage(res.message);
       setStep('DONE');
     } catch (err: unknown) {
       const normalized = normalizeAuthError(
@@ -159,7 +176,7 @@ export function ResetPasswordPage() {
     setErrorCode(null);
     setFieldErrors({});
     setMessage(null);
-    setCode('');
+    setToken('');
     setStep('REQUEST');
   }
 
@@ -213,45 +230,47 @@ export function ResetPasswordPage() {
             <AuthFormError message={formError} />
 
             <Button type="submit" className="w-full" disabled={loading}>
-              {loading ? 'Sending Instructions...' : 'Send Reset Code'}
+              {loading ? 'Sending Instructions...' : 'Send Reset Link'}
             </Button>
           </form>
         ) : step === 'CONFIRM' ? (
           <form onSubmit={handleConfirm} className="mt-5 space-y-4" noValidate>
             <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--pd-border)] bg-[var(--pd-surface-muted)] px-3 py-2 text-xs text-[var(--pd-ink-muted)]">
-              <span className="truncate">{email.trim()}</span>
+              <span className="truncate">
+                {email.trim() || 'Password reset verification'}
+              </span>
               <button
                 type="button"
                 onClick={handleRequestNewCode}
                 className="shrink-0 font-semibold text-[var(--pd-primary)] hover:underline cursor-pointer"
               >
-                Change / Resend
+                Request New Link
               </button>
             </div>
 
             <div>
               <label
-                htmlFor="reset-code"
+                htmlFor="reset-token"
                 className="mb-1.5 block text-xs font-medium text-[var(--pd-ink-muted)]"
               >
-                Reset Code
+                Reset Token
               </label>
               <Input
-                id="reset-code"
+                id="reset-token"
                 autoComplete="one-time-code"
-                value={code}
+                value={token}
                 onChange={(e) => {
-                  setCode(e.target.value);
-                  clearFieldError('code');
+                  setToken(e.target.value);
+                  clearFieldError('token');
                 }}
-                placeholder="Enter the reset code from your email"
-                className={authInputErrorClass(Boolean(fieldErrors.code))}
-                {...getFieldA11yProps('reset-code', fieldErrors.code)}
+                placeholder="Paste the reset token from your email"
+                className={authInputErrorClass(Boolean(fieldErrors.token))}
+                {...getFieldA11yProps('reset-token', fieldErrors.token)}
                 required
               />
               <AuthFieldError
-                id={authFieldErrorId('reset-code')}
-                message={fieldErrors.code}
+                id={authFieldErrorId('reset-token')}
+                message={fieldErrors.token}
               />
             </div>
 
@@ -383,13 +402,14 @@ export function ResetPasswordPage() {
             <AuthFormError
               message={formError}
               action={
-                errorCode === AUTH_ERROR_CODES.RESET_TOKEN_EXPIRED ? (
+                errorCode === AUTH_ERROR_CODES.RESET_TOKEN_EXPIRED ||
+                errorCode === AUTH_ERROR_CODES.INVALID_RESET_TOKEN ? (
                   <button
                     type="button"
                     onClick={handleRequestNewCode}
                     className="text-xs font-semibold text-[var(--pd-primary)] underline cursor-pointer"
                   >
-                    Request a new reset code
+                    Request a new reset link
                   </button>
                 ) : undefined
               }

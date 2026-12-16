@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
-import { and, eq, or } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   availabilityBlocks,
@@ -297,7 +297,6 @@ export function assertSeedAllowed(
 export type InsertOutcome = 'inserted' | 'skipped_existing' | 'protected_real';
 
 export interface DemoUserSeedInput {
-  uid: string;
   email: string;
   fullName: string;
   phone: string;
@@ -483,7 +482,7 @@ export class DrizzleSeedRepository implements SeedRepository {
         isDemo: users.isDemo,
       })
       .from(users)
-      .where(or(eq(users.uid, input.uid), eq(users.email, normalizedEmail)))
+      .where(eq(users.email, normalizedEmail))
       .limit(1);
 
     if (existing.length > 0) {
@@ -496,8 +495,8 @@ export class DrizzleSeedRepository implements SeedRepository {
     const [inserted] = await this.executor
       .insert(users)
       .values({
-        uid: input.uid,
         email: normalizedEmail,
+        emailVerified: true,
         fullName: input.fullName,
         phone: input.phone,
         role: input.role,
@@ -861,28 +860,24 @@ export async function runIdempotentSeed(options: {
 
     const demoUsersSpec: Record<string, DemoUserSeedInput> = {
       adminUser: {
-        uid: 'demo-admin-ops',
         email: seedAdminEmail,
         fullName: 'ProDrivers Operations Admin (Demo)',
         phone: '+234 803 000 0001',
         role: 'ADMIN',
       },
       customerAdaeze: {
-        uid: 'demo-cust-adaeze',
         email: 'adaeze.eze@demo.prodrivers.ng',
         fullName: 'Adaeze Eze',
         phone: '+234 809 412 8890',
         role: 'CUSTOMER',
       },
       customerTobi: {
-        uid: 'demo-cust-tobi',
         email: 'tobi.adeyemi@demo.prodrivers.ng',
         fullName: 'Tobi Adeyemi',
         phone: '+234 812 553 2041',
         role: 'CUSTOMER',
       },
       driverUserChinedu: {
-        uid: 'demo-driver-chinedu',
         email: 'chinedu.okafor@demo.prodrivers.ng',
         fullName: 'Chinedu Okafor',
         phone: '+234 803 771 1902',
@@ -890,7 +885,6 @@ export async function runIdempotentSeed(options: {
         avatarUrl: '/src/assets/images/driver_chinedu_okafor_1795309128141.jpg',
       },
       driverUserTunde: {
-        uid: 'demo-driver-tunde',
         email: 'tunde.balogun@demo.prodrivers.ng',
         fullName: 'Tunde Balogun',
         phone: '+234 805 619 3320',
@@ -898,7 +892,6 @@ export async function runIdempotentSeed(options: {
         avatarUrl: '/src/assets/images/driver_tunde_balogun_1795309128396.jpg',
       },
       driverUserAmaka: {
-        uid: 'demo-driver-amaka',
         email: 'amaka.nwosu@demo.prodrivers.ng',
         fullName: 'Amaka Nwosu',
         phone: '+234 814 228 9411',
@@ -906,7 +899,6 @@ export async function runIdempotentSeed(options: {
         avatarUrl: '/src/assets/images/driver_amaka_nwosu_1795309128080.jpg',
       },
       driverUserIbrahim: {
-        uid: 'demo-driver-ibrahim',
         email: 'ibrahim.musa@demo.prodrivers.ng',
         fullName: 'Ibrahim Musa',
         phone: '+234 802 904 1144',
@@ -914,7 +906,6 @@ export async function runIdempotentSeed(options: {
         avatarUrl: '/src/assets/images/driver_ibrahim_musa_1795309128443.jpg',
       },
       driverUserSegun: {
-        uid: 'demo-driver-segun',
         email: 'segun.adebayo@demo.prodrivers.ng',
         fullName: 'Segun Adebayo',
         phone: '+234 818 331 5092',
@@ -922,14 +913,12 @@ export async function runIdempotentSeed(options: {
         avatarUrl: '/src/assets/images/driver_tunde_balogun_1795309128396.jpg',
       },
       ownerUserEko: {
-        uid: 'demo-owner-eko',
         email: 'fleet@ekoexecutive.demo.ng',
         fullName: 'Babajide Sanwo (Eko Executive Fleet)',
         phone: '+234 700 356 3533',
         role: 'VEHICLE_OWNER',
       },
       ownerUserIkoyi: {
-        uid: 'demo-owner-ikoyi',
         email: 'dispatch@ikoyimobility.demo.ng',
         fullName: 'Folake Coker (Ikoyi Mobility Partners)',
         phone: '+234 809 778 2100',

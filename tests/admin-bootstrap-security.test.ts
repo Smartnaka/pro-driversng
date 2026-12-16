@@ -20,53 +20,45 @@ import {
   type AdminBootstrapRepository,
   type AdminBootstrapTokenRecord,
   type AdminBootstrapTransaction,
+  type SessionUserRow,
 } from '../src/server/admin-bootstrap.ts';
 import {
-  createRequireAuthMiddleware,
   isApprovedBootstrapIdentity,
   parseApprovedBootstrapEmails,
   requireRole,
   resolveRoleAssignment,
-  setSessionCookieOnResponse,
+  toAuthUser,
   verifyAdminBootstrapToken,
   type AuthRequest,
 } from '../src/server/auth.ts';
 import { AUTH_ERROR_CODES, AuthAppError, sendAuthError } from '../src/server/auth-errors.ts';
-import {
-  ServerSessionService,
-  type SessionRepository,
-  type SessionUserRow,
-  type SessionWithUser,
-  type UserSessionRecord,
-} from '../src/server/sessions.ts';
 
 const STRONG_BOOTSTRAP_SECRET =
   'prod_only_9f8e7d6c5b4a39281726354453627180_entropy';
 const STRONG_ROTATED_SECRET =
   'rotated_9a8b7c6d5e4f30291827364554637281_entropy';
-const TEST_SESSION_SECRET =
-  'unit_test_session_secret_with_at_least_32_characters';
 
 function makeUser(overrides: Partial<SessionUserRow> = {}): SessionUserRow {
+  const now = new Date('2026-01-01T00:00:00Z');
   return {
     id: overrides.id ?? 1,
-    uid: overrides.uid ?? `uid_${overrides.id ?? 1}`,
     email: overrides.email ?? 'customer@example.com',
+    emailVerified: overrides.emailVerified ?? true,
     fullName: overrides.fullName ?? 'Test User',
     phone: overrides.phone ?? '+234 800 000 0000',
     role: overrides.role ?? 'CUSTOMER',
-    passwordHash: overrides.passwordHash ?? 'salt:hash',
-    avatarUrl: null,
-    defaultPickupLocation: null,
-    onboardingCompleted: true,
-    notificationPrefs: {
+    avatarUrl: overrides.avatarUrl ?? null,
+    defaultPickupLocation: overrides.defaultPickupLocation ?? null,
+    onboardingCompleted: overrides.onboardingCompleted ?? true,
+    notificationPrefs: overrides.notificationPrefs ?? {
       bookingAlerts: true,
       paymentAlerts: true,
       marketingEmails: false,
     },
     isActive: overrides.isActive ?? true,
     isDemo: overrides.isDemo ?? false,
-    createdAt: overrides.createdAt ?? new Date('2026-01-01T00:00:00Z'),
+    createdAt: overrides.createdAt ?? now,
+    updatedAt: overrides.updatedAt ?? now,
   };
 }
 
@@ -270,84 +262,6 @@ class InMemoryBootstrapRepo implements AdminBootstrapRepository {
 
   async listRecentAuditLogs(limit = 50): Promise<AdminAuditLogRecord[]> {
     return [...this.auditLogs].reverse().slice(0, limit);
-  }
-}
-
-class InMemorySessionRepo implements SessionRepository {
-  private nextId = 1;
-  users: Map<number, SessionUserRow>;
-  sessions = new Map<string, UserSessionRecord>();
-
-  constructor(usersMap: Map<number, SessionUserRow>) {
-    this.users = usersMap;
-  }
-
-  async insertSession(params: {
-    sessionId: string;
-    userId: number;
-    tokenHash: string;
-    authMethod: string;
-    userAgent: string | null;
-    ipAddress: string | null;
-    expiresAt: Date;
-    idleExpiresAt: Date;
-    rotatedFromId?: number | null;
-    now: Date;
-  }): Promise<UserSessionRecord> {
-    const rec: UserSessionRecord = {
-      id: this.nextId++,
-      sessionId: params.sessionId,
-      userId: params.userId,
-      tokenHash: params.tokenHash,
-      authMethod: params.authMethod,
-      userAgent: params.userAgent,
-      ipAddress: params.ipAddress,
-      expiresAt: params.expiresAt,
-      idleExpiresAt: params.idleExpiresAt,
-      rotatedFromId: params.rotatedFromId ?? null,
-      graceUntil: null,
-      revokedAt: null,
-      revokedReason: null,
-      lastSeenAt: params.now,
-      createdAt: params.now,
-    };
-    this.sessions.set(rec.sessionId, rec);
-    return { ...rec };
-  }
-
-  async findSessionWithUserBySessionId(
-    sessionId: string
-  ): Promise<SessionWithUser | null> {
-    const s = this.sessions.get(sessionId);
-    if (!s) return null;
-    const u = this.users.get(s.userId);
-    if (!u) return null;
-    return { session: { ...s }, user: { ...u } };
-  }
-
-  async markSessionRotated(params: {
-    id: number;
-    revokedAt: Date;
-    revokedReason: string;
-    graceUntil: Date | null;
-  }): Promise<boolean> {
-    for (const s of this.sessions.values()) {
-      if (s.id === params.id && s.revokedAt === null) {
-        s.revokedAt = params.revokedAt;
-        s.revokedReason = params.revokedReason;
-        s.graceUntil = params.graceUntil;
-        return true;
-      }
-    }
-    return false;
-  }
-
-  async touchSessionActivity(): Promise<void> {}
-  async revokeBySessionId(): Promise<boolean> {
-    return false;
-  }
-  async revokeAllForUser(): Promise<number> {
-    return 0;
   }
 }
 
@@ -704,37 +618,52 @@ test('4. Email-bound single-use DB grant rejects wrong identity and revokes unus
   assert.equal(repo.users.get(grantee.id)?.role, 'CUSTOMER');
 });
 
-test('5. HTTP integration: /api/auth/admin-bootstrap rotates session cookie on escalation, blocks non-approved users, and exposes admin audit endpoints only to ADMIN', async () => {
+test('5. HTTP integration: /api/account/admin-bootstrap promotes approved identity once, blocks non-approved users, and exposes admin audit endpoints only to ADMIN', async () => {
   const repo = new InMemoryBootstrapRepo();
   const attacker = makeUser({ id: 30, email: 'customer.user@example.com', role: 'CUSTOMER' });
   const founder = makeUser({ id: 31, email: 'founder.ops@prodrivers.ng', role: 'CUSTOMER' });
   repo.seedUser(attacker);
   repo.seedUser(founder);
 
-  const sessionRepo = new InMemorySessionRepo(repo.users);
-  const sessionSvc = new ServerSessionService({
-    repo: sessionRepo,
-    getHmacSecret: () => TEST_SESSION_SECRET,
-  });
   const bootstrapSvc = new AdminBootstrapService({ repo });
-  const requireAuthMw = createRequireAuthMiddleware({ sessionSvc });
-
   const testEnv: NodeJS.ProcessEnv = {
     ADMIN_BOOTSTRAP_TOKEN: STRONG_BOOTSTRAP_SECRET,
     ADMIN_BOOTSTRAP_EMAILS: 'founder.ops@prodrivers.ng',
   };
 
+  const sessions = new Map<string, number>();
+  const requireTestAuth: express.RequestHandler = (req: AuthRequest, res, next) => {
+    const token = req.header('x-test-session') || '';
+    const userId = sessions.get(token);
+    const userRow = userId ? repo.users.get(userId) : undefined;
+    if (!userRow || !userRow.isActive) {
+      return sendAuthError(res, {
+        code: AUTH_ERROR_CODES.UNAUTHORIZED,
+        message: 'Authentication required.',
+        statusCode: 401,
+      });
+    }
+    req.authUser = toAuthUser(userRow, { hasPassword: true });
+    req.authSession = {
+      id: userRow.id,
+      token,
+      expiresAt: new Date(Date.now() + 3600_000),
+    };
+    req.authMethod = 'cookie';
+    next();
+  };
+
   const app = express();
   app.use(express.json());
 
-  app.post('/test/login', async (req, res) => {
+  app.post('/test/login', (req, res) => {
     const userId = Number(req.body.userId);
-    const { cookieToken } = await sessionSvc.createSession({ userId });
-    setSessionCookieOnResponse(res, req, cookieToken);
-    res.json({ ok: true });
+    const token = `tok_${userId}_${Date.now()}_${Math.random()}`;
+    sessions.set(token, userId);
+    res.json({ token });
   });
 
-  app.post('/api/auth/admin-bootstrap', requireAuthMw, async (req: AuthRequest, res) => {
+  app.post('/api/account/admin-bootstrap', requireTestAuth, async (req: AuthRequest, res) => {
     try {
       const providedToken =
         req.body?.bootstrapToken ?? req.headers['x-admin-bootstrap-token'];
@@ -745,16 +674,6 @@ test('5. HTTP integration: /api/auth/admin-bootstrap rotates session cookie on e
         userAgent: 'TestSuite',
         env: testEnv,
       });
-      if (req.authSession) {
-        const rotated = await sessionSvc.rotateSession(req.authSession, {
-          authMethod: 'BOOTSTRAP',
-          reason: 'PRIVILEGE_ESCALATION',
-          allowGraceWindow: false,
-        });
-        if (rotated.rotated) {
-          setSessionCookieOnResponse(res, req, rotated.cookieToken);
-        }
-      }
       res.json({ user: { id: user.id, role: user.role }, bootstrapDeactivated: true });
     } catch (err) {
       if (err instanceof AuthAppError) {
@@ -772,7 +691,7 @@ test('5. HTTP integration: /api/auth/admin-bootstrap rotates session cookie on e
     }
   });
 
-  app.get('/api/admin/audit-logs', requireAuthMw, requireRole('ADMIN'), async (_req, res) => {
+  app.get('/api/admin/audit-logs', requireTestAuth, requireRole('ADMIN'), async (_req, res) => {
     const status = await bootstrapSvc.getStatus(testEnv);
     res.json({ logs: status.recentAuditLogs, active: status.active });
   });
@@ -786,35 +705,39 @@ test('5. HTTP integration: /api/auth/admin-bootstrap rotates session cookie on e
     const baseUrl = `http://127.0.0.1:${port}`;
 
     // Unauthenticated attempt -> 401
-    const unauthRes = await fetch(`${baseUrl}/api/auth/admin-bootstrap`, {
+    const unauthRes = await fetch(`${baseUrl}/api/account/admin-bootstrap`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ bootstrapToken: STRONG_BOOTSTRAP_SECRET }),
     });
     assert.equal(unauthRes.status, 401);
 
-    // Login as attacker and founder
-    const loginAttacker = await fetch(`${baseUrl}/test/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId: attacker.id }),
-    });
-    const attackerCookie = (loginAttacker.headers.get('set-cookie') || '').split(';')[0];
+    const attackerToken = (
+      (await (
+        await fetch(`${baseUrl}/test/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId: attacker.id }),
+        })
+      ).json()) as { token: string }
+    ).token;
 
-    const loginFounder = await fetch(`${baseUrl}/test/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId: founder.id }),
-    });
-    const founderOldCookie = (loginFounder.headers.get('set-cookie') || '').split(';')[0];
+    const founderToken = (
+      (await (
+        await fetch(`${baseUrl}/test/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId: founder.id }),
+        })
+      ).json()) as { token: string }
+    ).token;
 
     // Attacker tries to claim admin with valid global secret -> 403
-    const attackerAttempt = await fetch(`${baseUrl}/api/auth/admin-bootstrap`, {
+    const attackerAttempt = await fetch(`${baseUrl}/api/account/admin-bootstrap`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Cookie: attackerCookie,
-        'X-Requested-With': 'XMLHttpRequest',
+        'x-test-session': attackerToken,
       },
       body: JSON.stringify({ bootstrapToken: STRONG_BOOTSTRAP_SECRET }),
     });
@@ -822,17 +745,16 @@ test('5. HTTP integration: /api/auth/admin-bootstrap rotates session cookie on e
 
     // Attacker cannot read admin audit logs -> 403
     const attackerAuditRes = await fetch(`${baseUrl}/api/admin/audit-logs`, {
-      headers: { Cookie: attackerCookie },
+      headers: { 'x-test-session': attackerToken },
     });
     assert.equal(attackerAuditRes.status, 403);
 
-    // Founder succeeds once and receives rotated session cookie
-    const founderRes = await fetch(`${baseUrl}/api/auth/admin-bootstrap`, {
+    // Founder succeeds once
+    const founderRes = await fetch(`${baseUrl}/api/account/admin-bootstrap`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Cookie: founderOldCookie,
-        'X-Requested-With': 'XMLHttpRequest',
+        'x-test-session': founderToken,
       },
       body: JSON.stringify({ bootstrapToken: STRONG_BOOTSTRAP_SECRET }),
     });
@@ -844,34 +766,24 @@ test('5. HTTP integration: /api/auth/admin-bootstrap rotates session cookie on e
     assert.equal(founderBody.user.role, 'ADMIN');
     assert.equal(founderBody.bootstrapDeactivated, true);
 
-    const founderNewCookie = (founderRes.headers.get('set-cookie') || '').split(';')[0];
-    assert.notEqual(founderNewCookie, founderOldCookie);
-
-    // Pre-elevation cookie is immediately invalidated after rotation
-    const oldCookieCheck = await fetch(`${baseUrl}/api/admin/audit-logs`, {
-      headers: { Cookie: founderOldCookie },
+    // Promoted founder accesses audit logs (fresh role loaded from users table)
+    const auditRes = await fetch(`${baseUrl}/api/admin/audit-logs`, {
+      headers: { 'x-test-session': founderToken },
     });
-    assert.equal(oldCookieCheck.status, 401);
-
-    // Rotated admin cookie accesses audit logs and sees bootstrap is now inactive
-    const newCookieCheck = await fetch(`${baseUrl}/api/admin/audit-logs`, {
-      headers: { Cookie: founderNewCookie },
-    });
-    assert.equal(newCookieCheck.status, 200);
-    const auditBody = (await newCookieCheck.json()) as {
+    assert.equal(auditRes.status, 200);
+    const auditBody = (await auditRes.json()) as {
       active: boolean;
       logs: AdminAuditLogRecord[];
     };
     assert.equal(auditBody.active, false);
     assert.ok(auditBody.logs.length >= 3);
 
-    // Replay by founder or attacker fails -> 403
-    const replayRes = await fetch(`${baseUrl}/api/auth/admin-bootstrap`, {
+    // Replay by founder fails -> 403
+    const replayRes = await fetch(`${baseUrl}/api/account/admin-bootstrap`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Cookie: founderNewCookie,
-        'X-Requested-With': 'XMLHttpRequest',
+        'x-test-session': founderToken,
       },
       body: JSON.stringify({ bootstrapToken: STRONG_BOOTSTRAP_SECRET }),
     });
@@ -881,7 +793,12 @@ test('5. HTTP integration: /api/auth/admin-bootstrap rotates session cookie on e
   }
 });
 
-test('6. DrizzleAdminBootstrapRepository persists single-use token, deactivation flag, and audit logs in PostgreSQL', async () => {
+test('6. DrizzleAdminBootstrapRepository persists single-use token, deactivation flag, and audit logs in PostgreSQL', async (t) => {
+  if (!process.env.DATABASE_URL && (!process.env.SQL_HOST || !process.env.SQL_DB_NAME)) {
+    t.skip('Database environment variables are not configured.');
+    return;
+  }
+
   const prevDisabledRows = await db
     .select()
     .from(platformSettings)
@@ -896,8 +813,8 @@ test('6. DrizzleAdminBootstrapRepository persists single-use token, deactivation
   const [attackerUser] = await db
     .insert(users)
     .values({
-      uid: `priv_attacker_${uniqueTag}`,
       email: `priv-attacker-${uniqueTag}@example.com`,
+      emailVerified: true,
       fullName: 'Privilege Attacker',
       role: 'CUSTOMER',
       isActive: true,
@@ -907,8 +824,8 @@ test('6. DrizzleAdminBootstrapRepository persists single-use token, deactivation
   const [approvedUser] = await db
     .insert(users)
     .values({
-      uid: `priv_approved_${uniqueTag}`,
       email: `priv-approved-${uniqueTag}@example.com`,
+      emailVerified: true,
       fullName: 'Privilege Approved Ops',
       role: 'CUSTOMER',
       isActive: true,
