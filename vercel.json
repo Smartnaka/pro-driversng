@@ -4,6 +4,10 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
+      "source": "/api/:path*",
+      "destination": "https://prodriversng-api.onrender.com/api/:path*"
+    },
+    {
       "source": "/((?!assets/|src/assets/).*)",
       "destination": "/index.html"
     }
