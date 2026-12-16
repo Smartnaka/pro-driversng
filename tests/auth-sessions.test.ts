@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import test from 'node:test';
 import { getTableColumns } from 'drizzle-orm';
+import { getTableConfig } from 'drizzle-orm/pg-core';
 import express from 'express';
 import { account, session, users, verification } from '../src/db/schema.ts';
 import {
@@ -51,6 +52,84 @@ test('1. Drizzle schema defines Better Auth tables with integer serial primary k
   assert.ok(verificationCols.identifier);
   assert.ok(verificationCols.value);
   assert.ok(verificationCols.expiresAt);
+
+  // Verify serial PKs, integer FKs with ON DELETE CASCADE, uniqueness, and indexes
+  for (const cols of [userCols, sessionCols, accountCols, verificationCols]) {
+    assert.equal(cols.id.columnType, 'PgSerial');
+    assert.equal(cols.id.primary, true);
+    assert.equal(cols.id.hasDefault, true);
+  }
+  assert.equal(userCols.email.isUnique, true);
+  assert.equal(sessionCols.token.isUnique, true);
+  assert.equal(sessionCols.userId.columnType, 'PgInteger');
+  assert.equal(accountCols.userId.columnType, 'PgInteger');
+
+  const getIndexColNames = (idx: ReturnType<typeof getTableConfig>['indexes'][number]) =>
+    idx.config.columns.map((c) => ('name' in c ? c.name : ''));
+
+  const sessionCfg = getTableConfig(session);
+  const sessionUserFk = sessionCfg.foreignKeys.find((fk) => {
+    const ref = fk.reference();
+    return ref.columns[0]?.name === 'user_id' && ref.foreignColumns[0]?.name === 'id';
+  });
+  assert.ok(sessionUserFk, 'session.user_id FK -> users.id missing');
+  assert.equal(sessionUserFk.onDelete, 'cascade');
+  assert.ok(
+    sessionCfg.indexes.some(
+      (idx) => !idx.config.unique && getIndexColNames(idx).join(',') === 'user_id'
+    ),
+    'session(user_id) index missing'
+  );
+  assert.ok(
+    sessionCfg.indexes.some(
+      (idx) => !idx.config.unique && getIndexColNames(idx).join(',') === 'expires_at'
+    ),
+    'session(expires_at) index missing'
+  );
+
+  const accountCfg = getTableConfig(account);
+  const accountUserFk = accountCfg.foreignKeys.find((fk) => {
+    const ref = fk.reference();
+    return ref.columns[0]?.name === 'user_id' && ref.foreignColumns[0]?.name === 'id';
+  });
+  assert.ok(accountUserFk, 'account.user_id FK -> users.id missing');
+  assert.equal(accountUserFk.onDelete, 'cascade');
+  assert.ok(
+    accountCfg.indexes.some(
+      (idx) => !idx.config.unique && getIndexColNames(idx).join(',') === 'user_id'
+    ),
+    'account(user_id) index missing'
+  );
+  assert.ok(
+    accountCfg.indexes.some(
+      (idx) =>
+        idx.config.unique === true &&
+        getIndexColNames(idx).join(',') === 'provider_id,account_id'
+    ),
+    'account(provider_id, account_id) composite unique index missing'
+  );
+
+  const verificationCfg = getTableConfig(verification);
+  assert.ok(
+    verificationCfg.indexes.some(
+      (idx) => !idx.config.unique && getIndexColNames(idx).join(',') === 'identifier'
+    ),
+    'verification(identifier) non-unique index missing'
+  );
+  assert.equal(
+    verificationCfg.indexes.some(
+      (idx) =>
+        idx.config.unique === true && getIndexColNames(idx).join(',') === 'identifier'
+    ),
+    false,
+    'verification(identifier) must remain non-unique for Better Auth'
+  );
+  assert.ok(
+    verificationCfg.indexes.some(
+      (idx) => !idx.config.unique && getIndexColNames(idx).join(',') === 'expires_at'
+    ),
+    'verification(expires_at) index missing'
+  );
 });
 
 test('2. Better Auth configures serial IDs, cookie prefix, basePath, trusted origins, and cross-origin cookie attributes', () => {

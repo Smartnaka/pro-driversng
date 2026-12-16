@@ -10,6 +10,7 @@ import {
   serial,
   text,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
@@ -56,7 +57,10 @@ export const session = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
   },
-  (table) => [index('idx_session_user_id').on(table.userId)]
+  (table) => [
+    index('idx_session_user_id').on(table.userId),
+    index('idx_session_expires_at').on(table.expiresAt),
+  ]
 );
 
 export const account = pgTable(
@@ -81,7 +85,13 @@ export const account = pgTable(
       .$onUpdate(() => new Date())
       .notNull(),
   },
-  (table) => [index('idx_account_user_id').on(table.userId)]
+  (table) => [
+    index('idx_account_user_id').on(table.userId),
+    uniqueIndex('uq_account_provider_account').on(
+      table.providerId,
+      table.accountId
+    ),
+  ]
 );
 
 export const verification = pgTable(
@@ -97,7 +107,10 @@ export const verification = pgTable(
       .$onUpdate(() => new Date())
       .notNull(),
   },
-  (table) => [index('idx_verification_identifier').on(table.identifier)]
+  (table) => [
+    index('idx_verification_identifier').on(table.identifier),
+    index('idx_verification_expires_at').on(table.expiresAt),
+  ]
 );
 
 export const rateLimitBuckets = pgTable(
