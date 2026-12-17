@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   adminBootstrap,
+  completeOnboarding,
   deactivateAccount,
   getMe,
   setPartnerRole,
@@ -14,6 +15,7 @@ export function createAccountRouter(): Router {
 
   router.get('/me', requireAuth, getMe);
   router.patch('/me', requireAuth, updateMe);
+  router.post('/onboarding/complete', requireAuth, completeOnboarding);
   router.post('/partner-role', requireAuth, setPartnerRole);
   router.post('/set-password', requireAuth, setPassword);
   router.post('/deactivate', requireAuth, deactivateAccount);

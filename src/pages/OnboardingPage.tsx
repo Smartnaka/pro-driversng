@@ -216,15 +216,15 @@ export function OnboardingPage() {
       allowOnboarding: false,
     });
     try {
-      await apiRequest('/api/account/me', {
-        method: 'PATCH',
-        body: JSON.stringify({ onboardingCompleted: true }),
+      await apiRequest('/api/account/onboarding/complete', {
+        method: 'POST',
       });
       await refreshUser();
       navigate(safeTarget, { replace: true });
     } catch (err: unknown) {
       const normalized = normalizeAuthError(err, 'Unable to finish setup.');
       setError(normalized.message);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
       if (normalized.isNetworkError) {
         showToast({
           id: 'network-error',
@@ -236,6 +236,95 @@ export function OnboardingPage() {
     } finally {
       setSaving(false);
     }
+  }
+
+  async function handleDeferOnboarding(reason: 'finish-later' | 'skip-vehicle') {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+
+    let draftSaveFailed = false;
+    try {
+      if (reason === 'finish-later') {
+        const trimmedName = fullName.trim();
+        const trimmedPhone = phone.trim();
+        const hasPhoneDigits = trimmedPhone.replace(/\D/g, '').length >= 7;
+
+        if ((role === 'CUSTOMER' || role === 'VEHICLE_OWNER') && step === 1) {
+          const payload: Record<string, unknown> = {
+            defaultPickupLocation:
+              role === 'VEHICLE_OWNER' ? vehicleLocation : defaultPickupLocation,
+          };
+          if (trimmedName.length >= 2) payload.fullName = trimmedName;
+          if (hasPhoneDigits) payload.phone = trimmedPhone;
+          if (avatarUrl) payload.avatarUrl = avatarUrl;
+          await apiRequest('/api/account/me', {
+            method: 'PATCH',
+            body: JSON.stringify(payload),
+          });
+        } else if (role === 'DRIVER' && step === 1) {
+          await apiRequest('/api/driver/profile', {
+            method: 'PATCH',
+            body: JSON.stringify({
+              fullName: trimmedName.length >= 2 ? trimmedName : undefined,
+              phone: hasPhoneDigits ? trimmedPhone : undefined,
+              location: driverLocation,
+              yearsExperience,
+              photoUrl: avatarUrl || undefined,
+            }),
+          });
+        } else if (role === 'DRIVER' && step === 2) {
+          const langs = languagesInput
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          await apiRequest('/api/driver/profile', {
+            method: 'PATCH',
+            body: JSON.stringify({
+              bio: bio.trim() || undefined,
+              categories: categories.length > 0 ? categories : undefined,
+              languages: langs.length > 0 ? langs : undefined,
+              hourlyRateNgn,
+              dailyRateNgn,
+              weeklyRateNgn,
+              monthlyRateNgn,
+            }),
+          });
+        }
+      }
+    } catch {
+      draftSaveFailed = true;
+    } finally {
+      setSaving(false);
+    }
+
+    if (draftSaveFailed) {
+      showToast({
+        id: 'onboarding-deferred',
+        variant: 'info',
+        title: 'Setup paused',
+        message:
+          'We could not save your latest unsaved edits. Your workspace will stay locked until you complete onboarding.',
+      });
+    } else if (reason === 'skip-vehicle') {
+      showToast({
+        id: 'onboarding-deferred',
+        variant: 'info',
+        title: 'Vehicle setup paused',
+        message:
+          'Your saved contact details are kept. Add a vehicle when you return to finish onboarding and unlock your fleet portal.',
+      });
+    } else {
+      showToast({
+        id: 'onboarding-deferred',
+        variant: 'info',
+        title: 'Setup paused',
+        message:
+          'Your progress is saved. Complete onboarding whenever you are ready to unlock your workspace.',
+      });
+    }
+
+    navigate('/', { replace: true });
   }
 
   async function handleCustomerSave(e: React.FormEvent) {
@@ -251,8 +340,10 @@ export function OnboardingPage() {
           phone: phone.trim(),
           avatarUrl: avatarUrl || null,
           defaultPickupLocation,
-          onboardingCompleted: true,
         }),
+      });
+      await apiRequest('/api/account/onboarding/complete', {
+        method: 'POST',
       });
       await refreshUser();
       setStep(2);
@@ -263,6 +354,7 @@ export function OnboardingPage() {
         'Unable to save customer profile.'
       );
       setError(normalized.message);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
       if (normalized.isNetworkError) {
         showToast({
           id: 'network-error',
@@ -516,7 +608,7 @@ export function OnboardingPage() {
           variant="outline"
           size="sm"
           disabled={saving}
-          onClick={() => completeOnboardingAndGo(postOnboardingRoute)}
+          onClick={() => void handleDeferOnboarding('finish-later')}
         >
           Finish Later
         </Button>
@@ -1221,15 +1313,27 @@ export function OnboardingPage() {
                   type="button"
                   variant="ghost"
                   disabled={saving}
-                  onClick={() => completeOnboardingAndGo(postOnboardingRoute)}
+                  onClick={() => void handleDeferOnboarding('skip-vehicle')}
                 >
                   Skip for Now
                 </Button>
               </div>
-              <Button type="submit" variant="primary" disabled={saving}>
-                <Car className="h-4 w-4" />
-                <span>{saving ? 'Submitting Vehicle...' : 'Submit Vehicle & Open Portal'}</span>
-              </Button>
+              <div className="flex flex-wrap gap-2">
+                {vehiclesCount > 0 ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={saving}
+                    onClick={() => completeOnboardingAndGo(postOnboardingRoute)}
+                  >
+                    Finish & Open Portal
+                  </Button>
+                ) : null}
+                <Button type="submit" variant="primary" disabled={saving}>
+                  <Car className="h-4 w-4" />
+                  <span>{saving ? 'Submitting Vehicle...' : 'Submit Vehicle & Open Portal'}</span>
+                </Button>
+              </div>
             </div>
           </form>
         </Card>

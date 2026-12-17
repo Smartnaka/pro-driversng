@@ -24,6 +24,7 @@ import {
   type AuthRepository,
 } from '../repositories/auth.repository.ts';
 import {
+  validateOnboardingRequirements,
   validatePartnerRoleBody,
   validateProfileUpdateBody,
   validateSetPasswordBody,
@@ -78,9 +79,71 @@ export class AuthService {
       phone: validated.phone,
       avatarUrl: validated.avatarUrl,
       defaultPickupLocation: validated.defaultPickupLocation,
-      onboardingCompleted: validated.onboardingCompleted,
       notificationPrefs: validated.notificationPrefs,
     });
+
+    return {
+      user: toAuthUser(updated, { hasPassword: authUser.hasPassword }),
+    };
+  }
+
+  async completeOnboarding(authUser: AuthUser, ctx: RequestClientContext) {
+    await accountActionRateLimiter.checkAndRecord({
+      key: `onboarding-complete:user:${authUser.id}:ip:${ctx.clientIp}`,
+      windowMs: 15 * 60 * 1000,
+      maxHits: 20,
+      message: 'Too many attempts. Please try again later.',
+    });
+
+    if (authUser.onboardingCompleted) {
+      return { user: authUser };
+    }
+
+    const userRow = await this.repo.findUserById(authUser.id);
+    if (!userRow) {
+      throw new AuthAppError({
+        code: AUTH_ERROR_CODES.UNAUTHORIZED,
+        message: 'Account not found.',
+        statusCode: 404,
+      });
+    }
+
+    if (!userRow.isActive) {
+      throw new AuthAppError({
+        code: AUTH_ERROR_CODES.FORBIDDEN,
+        message: 'This account has been deactivated.',
+        statusCode: 403,
+      });
+    }
+
+    if (userRow.onboardingCompleted) {
+      return {
+        user: toAuthUser(userRow, { hasPassword: authUser.hasPassword }),
+      };
+    }
+
+    const summary = await this.repo.loadProfileSummary(userRow.id);
+    validateOnboardingRequirements({
+      user: {
+        role: userRow.role as AuthUser['role'],
+        fullName: userRow.fullName,
+        phone: userRow.phone,
+        defaultPickupLocation: userRow.defaultPickupLocation,
+      },
+      driverProfile: summary.driverProfile,
+      vehicleOwner: summary.vehicleOwner,
+      driverDocsCount: summary.driverDocsCount,
+      ownerVehiclesCount: summary.ownerVehiclesCount,
+    });
+
+    const updated = await this.repo.markOnboardingCompleted(userRow.id);
+    if (!updated) {
+      throw new AuthAppError({
+        code: AUTH_ERROR_CODES.UNAUTHORIZED,
+        message: 'Account not found.',
+        statusCode: 404,
+      });
+    }
 
     return {
       user: toAuthUser(updated, { hasPassword: authUser.hasPassword }),

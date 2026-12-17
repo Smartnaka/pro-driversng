@@ -7,6 +7,7 @@ import {
   sendAuthError,
 } from '../auth-errors.ts';
 import type { AuthRequest } from '../middleware/auth.middleware.ts';
+import { isOriginAllowedForCors } from '../middleware/cors.middleware.ts';
 import { RateLimitError } from '../rate-limit.ts';
 import { authService } from '../services/auth.service.ts';
 import { getClientIp } from '../utils/http.ts';
@@ -78,6 +79,40 @@ export async function updateMe(req: AuthRequest, res: Response) {
     return sendAuthError(res, {
       code: AUTH_ERROR_CODES.SERVER_ERROR,
       message: 'Unable to update profile settings.',
+      statusCode: 500,
+    });
+  }
+}
+
+export async function completeOnboarding(req: AuthRequest, res: Response) {
+  const rawOrigin = Array.isArray(req.headers.origin)
+    ? req.headers.origin[0]
+    : req.headers.origin;
+  if (
+    typeof rawOrigin === 'string' &&
+    rawOrigin.trim() &&
+    !isOriginAllowedForCors(rawOrigin, req.headers)
+  ) {
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.FORBIDDEN,
+      message: 'Request origin is not allowed.',
+      statusCode: 403,
+    });
+  }
+
+  try {
+    const payload = await authService.completeOnboarding(
+      req.authUser!,
+      getRequestContext(req)
+    );
+    res.json(payload);
+  } catch (err: unknown) {
+    if (handleAccountError(res, err)) return;
+
+    console.error('Complete onboarding error:', err);
+    return sendAuthError(res, {
+      code: AUTH_ERROR_CODES.SERVER_ERROR,
+      message: 'Unable to complete onboarding right now.',
       statusCode: 500,
     });
   }

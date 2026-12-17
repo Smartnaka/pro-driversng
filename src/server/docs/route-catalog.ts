@@ -228,7 +228,6 @@ export const ROUTE_CATALOG: Record<string, OpenApiOperationMetadata> = {
           email: { type: 'string', format: 'email' },
           avatarUrl: { type: 'string', nullable: true },
           defaultPickupLocation: { type: 'string', nullable: true },
-          onboardingCompleted: { type: 'boolean' },
           notificationPrefs: { type: 'object', additionalProperties: true },
         },
       },
@@ -238,6 +237,22 @@ export const ROUTE_CATALOG: Record<string, OpenApiOperationMetadata> = {
       '200': { description: 'Updated profile' },
       '400': { description: 'Validation error' },
       '401': { description: 'Unauthenticated' },
+      '403': {
+        description:
+          'Forbidden attempt to modify protected account fields such as role or onboardingCompleted',
+      },
+    },
+  },
+  'POST /api/account/onboarding/complete': {
+    tags: ['Account'],
+    summary: 'Validate role-specific onboarding requirements and mark onboarding completed',
+    security: AUTH_SECURITY,
+    responses: {
+      '200': { description: 'Onboarding validated and marked completed' },
+      '400': { description: 'Required onboarding details are incomplete' },
+      '401': { description: 'Unauthenticated' },
+      '403': { description: 'Forbidden origin or deactivated account' },
+      '429': { description: 'Too many attempts' },
     },
   },
   'POST /api/account/partner-role': {

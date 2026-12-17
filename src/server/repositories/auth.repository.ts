@@ -20,7 +20,6 @@ export interface UpdateUserProfileInput {
   phone: string | null;
   avatarUrl: string | null;
   defaultPickupLocation: string | null;
-  onboardingCompleted: boolean;
   notificationPrefs: NotificationPrefs;
 }
 
@@ -185,7 +184,6 @@ export class AuthRepository {
           phone: input.phone,
           avatarUrl: input.avatarUrl,
           defaultPickupLocation: input.defaultPickupLocation,
-          onboardingCompleted: input.onboardingCompleted,
           notificationPrefs: input.notificationPrefs,
           updatedAt: new Date(),
         })
@@ -204,6 +202,19 @@ export class AuthRepository {
 
       return row;
     });
+  }
+
+  async markOnboardingCompleted(userId: number) {
+    const [row] = await db
+      .update(users)
+      .set({
+        onboardingCompleted: true,
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, userId))
+      .returning();
+
+    return row ?? null;
   }
 
   async deactivateUser(userId: number): Promise<void> {
