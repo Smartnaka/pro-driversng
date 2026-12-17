@@ -17,6 +17,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/api';
 import { formatDateTimeFull, type NotificationItem } from '../lib/format';
+import { getDashboardRoute, getRoleLabel, getSafeRedirect } from '../lib/routes';
 import { SafeImage } from './ui';
 
 export interface DashboardNavItem {
@@ -39,13 +40,6 @@ interface DashboardShellProps {
   children: React.ReactNode;
 }
 
-const ROLE_LABELS: Record<string, string> = {
-  CUSTOMER: 'Customer',
-  DRIVER: 'Professional Driver',
-  VEHICLE_OWNER: 'Fleet Partner',
-  ADMIN: 'Operations Admin',
-};
-
 export function DashboardShell({
   workspaceLabel,
   sectionLabel,
@@ -57,7 +51,7 @@ export function DashboardShell({
   primaryAction,
   children,
 }: DashboardShellProps) {
-  const { user, logout } = useAuth();
+  const { user, isSigningOut, logout } = useAuth();
   const navigate = useNavigate();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -120,8 +114,12 @@ export function DashboardShell({
       }
     }
     setNotifOpen(false);
-    if (item.linkUrl && item.linkUrl.startsWith('/')) {
-      navigate(item.linkUrl);
+    const safeLink = getSafeRedirect(item.linkUrl, '', {
+      role: user?.role,
+      allowOnboarding: false,
+    });
+    if (safeLink) {
+      navigate(safeLink);
     }
   }
 
@@ -136,20 +134,21 @@ export function DashboardShell({
   }
 
   async function handleSignOut() {
-    setProfileOpen(false);
-    setMobileMenuOpen(false);
-    await logout();
-    navigate('/login');
+    if (isSigningOut) return;
+    try {
+      await logout({
+        onSignedOut: () => {
+          setProfileOpen(false);
+          setMobileMenuOpen(false);
+          navigate('/', { replace: true });
+        },
+      });
+    } catch {
+      // AuthContext displays an error toast and preserves the current session on failure.
+    }
   }
 
-  const dashboardHome =
-    user?.role === 'ADMIN'
-      ? '/admin'
-      : user?.role === 'DRIVER'
-        ? '/dashboard/driver'
-        : user?.role === 'VEHICLE_OWNER'
-          ? '/dashboard/owner'
-          : '/dashboard';
+  const dashboardHome = user ? getDashboardRoute(user.role) : '/dashboard';
 
   const initials = (user?.fullName || 'PD')
     .split(' ')
@@ -276,10 +275,11 @@ export function DashboardShell({
         <button
           type="button"
           onClick={handleSignOut}
-          className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-600 hover:bg-red-50 hover:text-red-700 cursor-pointer"
+          disabled={isSigningOut}
+          className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-600 hover:bg-red-50 hover:text-red-700 cursor-pointer disabled:pointer-events-none disabled:opacity-50"
         >
           <LogOut className="h-4 w-4 shrink-0" />
-          <span>Sign Out</span>
+          <span>{isSigningOut ? 'Signing out...' : 'Sign Out'}</span>
         </button>
       </div>
     </div>
@@ -479,7 +479,7 @@ export function DashboardShell({
                       {user?.fullName}
                     </p>
                     <p className="truncate text-xs text-slate-500">
-                      {ROLE_LABELS[user?.role || 'CUSTOMER']} · {user?.email}
+                      {getRoleLabel(user?.role ?? 'CUSTOMER')} · {user?.email}
                     </p>
                   </div>
                   <div className="py-1">
@@ -512,10 +512,11 @@ export function DashboardShell({
                     <button
                       type="button"
                       onClick={handleSignOut}
-                      className="flex w-full items-center gap-2 px-4 py-2 text-left text-xs font-medium text-red-700 hover:bg-red-50 cursor-pointer"
+                      disabled={isSigningOut}
+                      className="flex w-full items-center gap-2 px-4 py-2 text-left text-xs font-medium text-red-700 hover:bg-red-50 cursor-pointer disabled:pointer-events-none disabled:opacity-50"
                     >
                       <LogOut className="h-3.5 w-3.5" />
-                      <span>Sign Out</span>
+                      <span>{isSigningOut ? 'Signing out...' : 'Sign Out'}</span>
                     </button>
                   </div>
                 </div>

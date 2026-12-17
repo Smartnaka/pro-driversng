@@ -23,7 +23,7 @@ import {
 import { Button, Card, Input, SafeImage, Select } from './ui';
 
 export function AccountSettingsPanel() {
-  const { user, refreshUser, logout } = useAuth();
+  const { user, refreshUser, clearLocalSession } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
 
@@ -244,8 +244,11 @@ export function AccountSettingsPanel() {
         method: 'POST',
         body: JSON.stringify({ password: deactivatePassword }),
       });
-      await logout();
-      navigate('/login?deactivated=1', { replace: true });
+      clearLocalSession({
+        onCleared: () => {
+          navigate('/login?deactivated=1', { replace: true });
+        },
+      });
     } catch (err: unknown) {
       const normalized = normalizeAuthError(
         err,

@@ -202,7 +202,7 @@ export const auth = betterAuth({
       onboardingCompleted: {
         type: 'boolean',
         defaultValue: false,
-        input: true,
+        input: false,
       },
       isActive: {
         type: 'boolean',
@@ -367,7 +367,7 @@ export const auth = betterAuth({
               role: resolvedRole,
               isActive: true,
               isDemo: false,
-              onboardingCompleted: Boolean(userData.onboardingCompleted),
+              onboardingCompleted: resolvedRole === 'ADMIN',
             },
           };
         },

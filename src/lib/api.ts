@@ -16,7 +16,6 @@ const CREDENTIAL_AUTH_PATHS = [
   '/api/auth/request-password-reset',
   '/api/auth/reset-password',
   '/api/auth/change-password',
-  '/api/account/me',
   '/api/account/set-password',
   '/api/account/deactivate',
 ];
@@ -62,7 +61,7 @@ export function registerSessionExpiredHandler(
   sessionExpiredHandler = fn;
 }
 
-function isCredentialCheckPath(path: string): boolean {
+function isCredentialCheckPath(path: string, method: string): boolean {
   let cleanPath = path.split('?')[0];
   if (/^https?:\/\//i.test(cleanPath)) {
     try {
@@ -70,6 +69,9 @@ function isCredentialCheckPath(path: string): boolean {
     } catch {
       // Keep original path
     }
+  }
+  if (cleanPath === '/api/account/me' && method.toUpperCase() === 'GET') {
+    return true;
   }
   return CREDENTIAL_AUTH_PATHS.some((p) => cleanPath === p);
 }
@@ -87,7 +89,8 @@ async function parseResponseBodySafe(res: Response): Promise<unknown> {
 function buildApiErrorFromResponse(
   path: string,
   status: number,
-  body: unknown
+  body: unknown,
+  method: string = 'GET'
 ): ApiError {
   const parsed = parseServerErrorResponse(status, body);
   const apiError = new ApiError({
@@ -100,7 +103,7 @@ function buildApiErrorFromResponse(
 
   const shouldNotifySessionExpired =
     apiError.code === AUTH_ERROR_CODES.SESSION_EXPIRED ||
-    (status === 401 && !isCredentialCheckPath(path));
+    (status === 401 && !isCredentialCheckPath(path, method));
 
   if (shouldNotifySessionExpired && sessionExpiredHandler) {
     sessionExpiredHandler(apiError);
@@ -139,7 +142,7 @@ export async function apiRequest<T>(
 
   const body = await parseResponseBodySafe(res);
   if (!res.ok) {
-    throw buildApiErrorFromResponse(path, res.status, body);
+    throw buildApiErrorFromResponse(path, res.status, body, options.method ?? 'GET');
   }
 
   if (body === null) {
@@ -176,7 +179,7 @@ export async function apiFetchBlob(
 
   if (!res.ok) {
     const body = await parseResponseBodySafe(res);
-    throw buildApiErrorFromResponse(path, res.status, body);
+    throw buildApiErrorFromResponse(path, res.status, body, 'GET');
   }
 
   const contentType =

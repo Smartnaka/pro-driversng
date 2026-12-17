@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { Check, Eye, EyeOff } from 'lucide-react';
 import {
   AuthFieldError,
@@ -20,7 +20,7 @@ import {
   type AuthFieldErrors,
 } from '../lib/auth-errors';
 import { LAGOS_LOCATIONS } from '../lib/format';
-import { getPostAuthRoute } from './LoginPage';
+import { buildLoginUrl, getSafeRedirect } from '../lib/routes';
 
 const ROLE_OPTIONS: {
   id: 'CUSTOMER' | 'DRIVER' | 'VEHICLE_OWNER';
@@ -47,21 +47,35 @@ const ROLE_OPTIONS: {
   },
 ];
 
+function parseRequestedRole(
+  rawRole: string | null
+): 'CUSTOMER' | 'DRIVER' | 'VEHICLE_OWNER' {
+  const normalized = rawRole?.trim().toUpperCase();
+  if (normalized === 'DRIVER' || normalized === 'VEHICLE_OWNER') {
+    return normalized;
+  }
+  return 'CUSTOMER';
+}
+
 export function RegisterPage() {
   const [searchParams] = useSearchParams();
-  const initialRole = searchParams.get('role');
-  const validRole =
-    initialRole === 'DRIVER' || initialRole === 'VEHICLE_OWNER'
-      ? initialRole
-      : 'CUSTOMER';
+  const roleParam = searchParams.get('role');
+  const safeRedirect = getSafeRedirect(searchParams.get('redirect'), '', {
+    allowOnboarding: false,
+  });
 
   const { registerAccount, loginWithGoogle } = useAuth();
   const { showToast } = useToast();
-  const navigate = useNavigate();
 
-  const [role, setRole] = useState<'CUSTOMER' | 'DRIVER' | 'VEHICLE_OWNER'>(
-    validRole
+  const [role, setRole] = useState<'CUSTOMER' | 'DRIVER' | 'VEHICLE_OWNER'>(() =>
+    parseRequestedRole(roleParam)
   );
+
+  useEffect(() => {
+    if (roleParam !== null) {
+      setRole(parseRequestedRole(roleParam));
+    }
+  }, [roleParam]);
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('+234 ');
@@ -119,7 +133,7 @@ export function RegisterPage() {
     setFieldErrors({});
     setSubmitting(true);
     try {
-      const created = await registerAccount({
+      await registerAccount({
         email: email.trim(),
         password,
         confirmPassword,
@@ -131,7 +145,6 @@ export function RegisterPage() {
         yearsExperience,
       });
       setSuccess('Account created. Taking you to onboarding...');
-      navigate(getPostAuthRoute(created), { replace: true });
     } catch (err: unknown) {
       const normalized = normalizeAuthError(
         err,
@@ -162,7 +175,7 @@ export function RegisterPage() {
     setSuccess(null);
     setGoogleSubmitting(true);
     try {
-      await loginWithGoogle(role);
+      await loginWithGoogle(role, safeRedirect || undefined);
     } catch (err: unknown) {
       const normalized = normalizeAuthError(err, 'Google Sign-Up failed.');
       setErrorCode(normalized.code);
@@ -227,7 +240,7 @@ export function RegisterPage() {
             <span>
               {googleSubmitting
                 ? 'Connecting to Google...'
-                : `Continue with Google as ${activeRoleInfo.label}`}
+                : 'Continue with Google'}
             </span>
           </Button>
         </div>
@@ -511,7 +524,7 @@ export function RegisterPage() {
               errorCode === AUTH_ERROR_CODES.EMAIL_ALREADY_EXISTS ? (
                 <div className="flex flex-wrap gap-3 text-xs">
                   <Link
-                    to="/login"
+                    to={buildLoginUrl({ redirect: safeRedirect || undefined })}
                     className="font-semibold text-[var(--pd-primary)] underline"
                   >
                     Sign in instead
@@ -540,7 +553,7 @@ export function RegisterPage() {
         <p className="mt-6 text-center text-xs text-[var(--pd-ink-muted)]">
           Already registered?{' '}
           <Link
-            to="/login"
+            to={buildLoginUrl({ redirect: safeRedirect || undefined })}
             className="font-semibold text-[var(--pd-primary)] hover:underline"
           >
             Sign in

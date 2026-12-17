@@ -32,6 +32,7 @@ import {
   readDocumentFileAsDataUrl,
   readImageFileAsDataUrl,
 } from '../lib/media';
+import { getDashboardRoute, getSafeRedirect } from '../lib/routes';
 
 const DRIVER_CATEGORIES = [
   'Executive Chauffeur',
@@ -56,6 +57,7 @@ export function OnboardingPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedPartnerRole = searchParams.get('partnerRole');
+  const redirectParam = searchParams.get('redirect');
 
   const [step, setStep] = useState(1);
   const [loading, setLoading] = useState(true);
@@ -108,27 +110,34 @@ export function OnboardingPage() {
   const [vehicleDesc, setVehicleDesc] = useState('');
 
   useEffect(() => {
+    if (!requestedPartnerRole) return;
+
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete('partnerRole');
+    setSearchParams(nextParams, { replace: true });
+
+    showToast({
+      id: 'partner-role-link-ignored',
+      variant: 'info',
+      title: 'Account role unchanged',
+      message:
+        'Account role changes are not applied automatically from a link. To sign up as a partner, register with email or contact support.',
+    });
+  }, [requestedPartnerRole, searchParams, setSearchParams, showToast]);
+
+  useEffect(() => {
+    let cancelled = false;
+
     async function load() {
       setLoading(true);
       try {
-        if (
-          requestedPartnerRole === 'DRIVER' ||
-          requestedPartnerRole === 'VEHICLE_OWNER'
-        ) {
-          await apiRequest('/api/account/partner-role', {
-            method: 'POST',
-            body: JSON.stringify({ role: requestedPartnerRole }),
-          }).catch(() => undefined);
-          await refreshUser();
-          setSearchParams({}, { replace: true });
-        }
-
         const res = await apiRequest<{
           user: NonNullable<typeof user>;
           driverProfile: DriverProfile | null;
           driverDocsCount: number;
           ownerVehiclesCount: number;
         }>('/api/account/me');
+        if (cancelled) return;
 
         setFullName(res.user.fullName);
         setPhone(res.user.phone || '+234 ');
@@ -155,6 +164,7 @@ export function OnboardingPage() {
           }
         }
       } catch (err: unknown) {
+        if (cancelled) return;
         const normalized = normalizeAuthError(
           err,
           'Unable to load onboarding state.'
@@ -169,39 +179,49 @@ export function OnboardingPage() {
           });
         }
       } finally {
-        setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+        }
       }
     }
-    load();
-  }, [requestedPartnerRole, refreshUser, setSearchParams, showToast]);
+    void load();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [showToast]);
 
   const role = user?.role || 'CUSTOMER';
   const totalSteps = role === 'DRIVER' ? 3 : 2;
-  const dashboardRoute =
-    role === 'DRIVER'
-      ? '/dashboard/driver'
-      : role === 'VEHICLE_OWNER'
-        ? '/dashboard/owner'
-        : role === 'ADMIN'
-          ? '/admin'
-          : '/dashboard';
+  const dashboardRoute = getDashboardRoute(role);
+  const postOnboardingRoute = getSafeRedirect(redirectParam, dashboardRoute, {
+    role,
+    allowOnboarding: false,
+  });
 
   const navItems: DashboardNavItem[] = [
     { id: 'onboarding', label: 'Setup Checklist', icon: Compass },
     { id: 'dashboard', label: 'Open Dashboard', icon: CheckCircle2, to: dashboardRoute },
   ];
 
-  async function completeOnboardingAndGo(targetRoute: string) {
-    if (saving) return;
+  async function completeOnboardingAndGo(
+    targetRoute?: string,
+    options?: { skipSavingGuard?: boolean }
+  ) {
+    if (saving && !options?.skipSavingGuard) return;
     setSaving(true);
     setError(null);
+    const safeTarget = getSafeRedirect(targetRoute, postOnboardingRoute, {
+      role,
+      allowOnboarding: false,
+    });
     try {
       await apiRequest('/api/account/me', {
         method: 'PATCH',
         body: JSON.stringify({ onboardingCompleted: true }),
       });
       await refreshUser();
-      navigate(targetRoute);
+      navigate(safeTarget, { replace: true });
     } catch (err: unknown) {
       const normalized = normalizeAuthError(err, 'Unable to finish setup.');
       setError(normalized.message);
@@ -236,6 +256,7 @@ export function OnboardingPage() {
       });
       await refreshUser();
       setStep(2);
+      navigate(postOnboardingRoute, { replace: true });
     } catch (err: unknown) {
       const normalized = normalizeAuthError(
         err,
@@ -441,7 +462,7 @@ export function OnboardingPage() {
         }),
       });
       setVehiclesCount((c) => c + 1);
-      await completeOnboardingAndGo('/dashboard/owner');
+      await completeOnboardingAndGo(postOnboardingRoute, { skipSavingGuard: true });
     } catch (err: unknown) {
       const normalized = normalizeAuthError(
         err,
@@ -472,6 +493,10 @@ export function OnboardingPage() {
     );
   }
 
+  if (user?.role === 'ADMIN') {
+    return null;
+  }
+
   return (
     <DashboardShell
       workspaceLabel={
@@ -491,7 +516,7 @@ export function OnboardingPage() {
           variant="outline"
           size="sm"
           disabled={saving}
-          onClick={() => completeOnboardingAndGo(dashboardRoute)}
+          onClick={() => completeOnboardingAndGo(postOnboardingRoute)}
         >
           Finish Later
         </Button>
@@ -635,7 +660,7 @@ export function OnboardingPage() {
               <Link to="/book">
                 <Button variant="primary">Book Your First Trip</Button>
               </Link>
-              <Link to="/dashboard">
+              <Link to={postOnboardingRoute}>
                 <Button variant="outline">Go to Customer Dashboard</Button>
               </Link>
             </div>
@@ -955,7 +980,7 @@ export function OnboardingPage() {
                 type="button"
                 variant="primary"
                 disabled={saving}
-                onClick={() => completeOnboardingAndGo('/dashboard/driver')}
+                onClick={() => completeOnboardingAndGo(postOnboardingRoute)}
               >
                 <UserCheck className="h-4 w-4" />
                 <span>Finish & Open Driver Workspace</span>
@@ -1195,7 +1220,8 @@ export function OnboardingPage() {
                 <Button
                   type="button"
                   variant="ghost"
-                  onClick={() => completeOnboardingAndGo('/dashboard/owner')}
+                  disabled={saving}
+                  onClick={() => completeOnboardingAndGo(postOnboardingRoute)}
                 >
                   Skip for Now
                 </Button>

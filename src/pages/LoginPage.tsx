@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { CheckCircle2, Eye, EyeOff, ShieldCheck } from 'lucide-react';
 import {
   AuthFieldError,
@@ -10,39 +10,27 @@ import {
 } from '../components/auth/AuthFormError';
 import { GoogleIcon } from '../components/auth/GoogleIcon';
 import { Button, Card, Input } from '../components/ui';
-import { useAuth, type AppUser } from '../context/AuthContext';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import {
   normalizeAuthError,
   validateLoginFields,
   type AuthFieldErrors,
 } from '../lib/auth-errors';
-
-export function getPostAuthRoute(user: AppUser, redirectParam?: string | null) {
-  if (redirectParam && redirectParam.startsWith('/')) {
-    return redirectParam;
-  }
-  if (!user.onboardingCompleted && user.role !== 'ADMIN') {
-    return '/onboarding';
-  }
-  if (user.role === 'ADMIN') return '/admin';
-  if (user.role === 'DRIVER') return '/dashboard/driver';
-  if (user.role === 'VEHICLE_OWNER') return '/dashboard/owner';
-  return '/dashboard';
-}
+import { getSafeRedirect } from '../lib/routes';
 
 export function LoginPage() {
   const {
-    user,
     sessionExpired,
     clearSessionExpired,
     loginWithGoogle,
     loginWithPassword,
   } = useAuth();
   const { showToast } = useToast();
-  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const redirectParam = searchParams.get('redirect');
+  const safeRedirect = getSafeRedirect(searchParams.get('redirect'), '', {
+    allowOnboarding: false,
+  });
   const resetSuccess = searchParams.get('reset') === 'success';
   const deactivatedNotice = searchParams.get('deactivated') === '1';
   const sessionExpiredParam = searchParams.get('session') === 'expired';
@@ -70,12 +58,6 @@ export function LoginPage() {
   const [googleSubmitting, setGoogleSubmitting] = useState(false);
 
   const isBusy = submitting || googleSubmitting;
-
-  useEffect(() => {
-    if (user) {
-      navigate(getPostAuthRoute(user, redirectParam), { replace: true });
-    }
-  }, [user, navigate, redirectParam]);
 
   useEffect(() => {
     if (sessionExpired || sessionExpiredParam) {
@@ -114,10 +96,7 @@ export function LoginPage() {
     setFieldErrors({});
     setSubmitting(true);
     try {
-      const signedUser = await loginWithPassword(trimmedEmail, password);
-      navigate(getPostAuthRoute(signedUser, redirectParam), {
-        replace: true,
-      });
+      await loginWithPassword(trimmedEmail, password);
     } catch (err: unknown) {
       const normalized = normalizeAuthError(err, 'Unable to sign in.');
       setFieldErrors(normalized.fieldErrors);
@@ -149,10 +128,7 @@ export function LoginPage() {
     clearSessionExpired();
     setGoogleSubmitting(true);
     try {
-      await loginWithGoogle(
-        undefined,
-        redirectParam && redirectParam.startsWith('/') ? redirectParam : undefined
-      );
+      await loginWithGoogle(undefined, safeRedirect || undefined);
     } catch (err: unknown) {
       const normalized = normalizeAuthError(err, 'Google Sign-In failed.');
       setFormError(normalized.message);
@@ -329,7 +305,7 @@ export function LoginPage() {
           <p className="mt-6 text-center text-xs text-[var(--pd-ink-muted)]">
             New to ProDrivers?{' '}
             <Link
-              to="/register"
+              to={safeRedirect ? `/register?redirect=${encodeURIComponent(safeRedirect)}` : '/register'}
               className="font-semibold text-[var(--pd-primary)] hover:underline"
             >
               Create an account

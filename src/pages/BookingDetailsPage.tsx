@@ -30,6 +30,7 @@ import {
   getStatusLabel,
   type BookingRecord,
 } from '../lib/format';
+import { getDashboardRoute } from '../lib/routes';
 
 interface BookingDetailResponse {
   booking: BookingRecord;
@@ -106,14 +107,7 @@ export function BookingDetailsPage() {
     loadDetail();
   }, [loadDetail]);
 
-  const dashboardRoute =
-    user?.role === 'ADMIN'
-      ? '/admin'
-      : user?.role === 'DRIVER'
-        ? '/dashboard/driver'
-        : user?.role === 'VEHICLE_OWNER'
-          ? '/dashboard/owner'
-          : '/dashboard';
+  const dashboardRoute = user ? getDashboardRoute(user.role) : '/dashboard';
 
   const navItems: DashboardNavItem[] = [
     { id: 'back', label: 'Back to Dashboard', icon: LayoutDashboard, to: dashboardRoute },

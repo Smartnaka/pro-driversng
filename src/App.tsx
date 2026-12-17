@@ -2,7 +2,14 @@ import React from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { Footer } from './components/Footer';
 import { Navbar } from './components/Navbar';
-import { AuthProvider, useAuth } from './context/AuthContext';
+import {
+  OnboardingRoute,
+  PublicOnlyRoute,
+  RequireAuthRoute,
+  RequireOnboardingRoute,
+  RequireRoleRoute,
+} from './components/routing/RouteGuards';
+import { AuthProvider } from './context/AuthContext';
 import { ToastProvider } from './context/ToastContext';
 import { AdminDashboard } from './pages/AdminDashboard';
 import { BookingDetailsPage } from './pages/BookingDetailsPage';
@@ -19,44 +26,6 @@ import { OnboardingPage } from './pages/OnboardingPage';
 import { OwnerDashboard } from './pages/OwnerDashboard';
 import { RegisterPage } from './pages/RegisterPage';
 import { ResetPasswordPage } from './pages/ResetPasswordPage';
-
-function ProtectedRoute({
-  children,
-  allowedRoles,
-}: {
-  children: React.ReactNode;
-  allowedRoles?: string[];
-}) {
-  const { user, loading, sessionExpired } = useAuth();
-  const location = useLocation();
-
-  if (loading) {
-    return (
-      <div className="mx-auto max-w-5xl px-4 py-20">
-        <div className="h-40 animate-pulse rounded-xl bg-slate-100" />
-      </div>
-    );
-  }
-
-  if (!user) {
-    const redirectTarget = `${location.pathname}${location.search}`;
-    const loginParams = new URLSearchParams();
-    if (sessionExpired) {
-      loginParams.set('session', 'expired');
-    }
-    if (redirectTarget && redirectTarget !== '/') {
-      loginParams.set('redirect', redirectTarget);
-    }
-    const qs = loginParams.toString();
-    return <Navigate to={qs ? `/login?${qs}` : '/login'} replace />;
-  }
-
-  if (allowedRoles && !allowedRoles.includes(user.role)) {
-    return <Navigate to="/" replace />;
-  }
-
-  return <>{children}</>;
-}
 
 function AppRoutes() {
   const { pathname } = useLocation();
@@ -80,55 +49,87 @@ function AppRoutes() {
           <Route path="/cars" element={<CarsPage />} />
           <Route path="/cars/:id" element={<CarDetailsPage />} />
           <Route path="/book" element={<BookingPage />} />
-          <Route path="/login" element={<LoginPage />} />
-          <Route path="/register" element={<RegisterPage />} />
+          <Route
+            path="/login"
+            element={
+              <PublicOnlyRoute>
+                <LoginPage />
+              </PublicOnlyRoute>
+            }
+          />
+          <Route
+            path="/register"
+            element={
+              <PublicOnlyRoute>
+                <RegisterPage />
+              </PublicOnlyRoute>
+            }
+          />
           <Route path="/reset-password" element={<ResetPasswordPage />} />
           <Route
             path="/onboarding"
             element={
-              <ProtectedRoute>
+              <OnboardingRoute>
                 <OnboardingPage />
-              </ProtectedRoute>
+              </OnboardingRoute>
             }
           />
           <Route
             path="/dashboard"
             element={
-              <ProtectedRoute>
-                <CustomerDashboard />
-              </ProtectedRoute>
+              <RequireAuthRoute>
+                <RequireOnboardingRoute>
+                  <RequireRoleRoute allowedRoles={['CUSTOMER']}>
+                    <CustomerDashboard />
+                  </RequireRoleRoute>
+                </RequireOnboardingRoute>
+              </RequireAuthRoute>
             }
           />
           <Route
             path="/dashboard/bookings/:id"
             element={
-              <ProtectedRoute>
-                <BookingDetailsPage />
-              </ProtectedRoute>
+              <RequireAuthRoute>
+                <RequireOnboardingRoute>
+                  <BookingDetailsPage />
+                </RequireOnboardingRoute>
+              </RequireAuthRoute>
             }
           />
           <Route
             path="/dashboard/driver"
             element={
-              <ProtectedRoute allowedRoles={['DRIVER', 'ADMIN']}>
-                <DriverDashboard />
-              </ProtectedRoute>
+              <RequireAuthRoute>
+                <RequireOnboardingRoute>
+                  <RequireRoleRoute allowedRoles={['DRIVER']}>
+                    <DriverDashboard />
+                  </RequireRoleRoute>
+                </RequireOnboardingRoute>
+              </RequireAuthRoute>
             }
           />
           <Route
             path="/dashboard/owner"
             element={
-              <ProtectedRoute allowedRoles={['VEHICLE_OWNER', 'ADMIN']}>
-                <OwnerDashboard />
-              </ProtectedRoute>
+              <RequireAuthRoute>
+                <RequireOnboardingRoute>
+                  <RequireRoleRoute allowedRoles={['VEHICLE_OWNER']}>
+                    <OwnerDashboard />
+                  </RequireRoleRoute>
+                </RequireOnboardingRoute>
+              </RequireAuthRoute>
             }
           />
           <Route
             path="/admin"
             element={
-              <ProtectedRoute allowedRoles={['ADMIN']}>
-                <AdminDashboard />
-              </ProtectedRoute>
+              <RequireAuthRoute>
+                <RequireOnboardingRoute>
+                  <RequireRoleRoute allowedRoles={['ADMIN']}>
+                    <AdminDashboard />
+                  </RequireRoleRoute>
+                </RequireOnboardingRoute>
+              </RequireAuthRoute>
             }
           />
           <Route path="*" element={<Navigate to="/" replace />} />

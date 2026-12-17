@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth, type AppUser } from '../context/AuthContext';
-import { getStatusLabel } from '../lib/format';
+import { getDashboardRoute, getRoleLabel } from '../lib/routes';
 import { ProDriversLogo } from './ProDriversLogo';
 import { Button, cn } from './ui';
 
@@ -22,19 +22,6 @@ const PRIMARY_NAV_LINKS = [
 ] as const;
 
 const PARTNER_REGISTER_PATH = '/register?role=DRIVER';
-
-function getDashboardHref(role: AppUser['role']): string {
-  switch (role) {
-    case 'ADMIN':
-      return '/admin';
-    case 'DRIVER':
-      return '/dashboard/driver';
-    case 'VEHICLE_OWNER':
-      return '/dashboard/owner';
-    default:
-      return '/dashboard';
-  }
-}
 
 function getInitials(fullName: string): string {
   const parts = fullName.trim().split(/\s+/).filter(Boolean);
@@ -93,20 +80,19 @@ function UserAvatar({
 }
 
 export function Navbar() {
-  const { user, loading, logout } = useAuth();
+  const { user, loading, isSigningOut, logout } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [isScrolled, setIsScrolled] = useState(false);
-  const [signingOut, setSigningOut] = useState(false);
 
   const accountMenuRef = useRef<HTMLDivElement>(null);
   const accountTriggerRef = useRef<HTMLButtonElement>(null);
   const mobileTriggerRef = useRef<HTMLButtonElement>(null);
 
-  const dashboardHref = user ? getDashboardHref(user.role) : '/dashboard';
+  const dashboardHref = user ? getDashboardRoute(user.role) : '/dashboard';
   const dashboardLabel = user?.role === 'ADMIN' ? 'Admin' : 'Dashboard';
   const DashboardIcon = user?.role === 'ADMIN' ? Shield : LayoutDashboard;
   const firstName = user?.fullName.trim().split(/\s+/)[0] || 'Account';
@@ -205,14 +191,16 @@ export function Navbar() {
   }
 
   async function handleSignOut() {
-    if (signingOut) return;
-    setSigningOut(true);
+    if (isSigningOut) return;
     try {
-      await logout();
-      closeMenus();
-      navigate('/');
-    } finally {
-      setSigningOut(false);
+      await logout({
+        onSignedOut: () => {
+          closeMenus();
+          navigate('/', { replace: true });
+        },
+      });
+    } catch {
+      // AuthContext displays an error toast and preserves the current session on failure.
     }
   }
 
@@ -326,7 +314,7 @@ export function Navbar() {
                           {user.email}
                         </p>
                         <p className="mt-1 text-[11px] font-medium text-[var(--pd-primary)]">
-                          {getStatusLabel(user.role)}
+                          {getRoleLabel(user.role)}
                         </p>
                       </div>
 
@@ -358,11 +346,11 @@ export function Navbar() {
                         type="button"
                         role="menuitem"
                         onClick={handleSignOut}
-                        disabled={signingOut}
+                        disabled={isSigningOut}
                         className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm font-medium text-[var(--pd-ink-muted)] transition-colors duration-150 hover:bg-[var(--pd-surface-muted)] hover:text-[var(--pd-ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pd-primary)] disabled:pointer-events-none disabled:opacity-50 motion-reduce:transition-none"
                       >
                         <LogOut aria-hidden="true" className="h-4 w-4 shrink-0" />
-                        <span>{signingOut ? 'Signing out...' : 'Sign out'}</span>
+                        <span>{isSigningOut ? 'Signing out...' : 'Sign out'}</span>
                       </button>
                     </div>
                   ) : null}
@@ -498,7 +486,7 @@ export function Navbar() {
                         {user.email}
                       </p>
                       <p className="mt-0.5 text-[11px] font-medium text-[var(--pd-primary)]">
-                        {getStatusLabel(user.role)}
+                        {getRoleLabel(user.role)}
                       </p>
                     </div>
                   </div>
@@ -525,11 +513,11 @@ export function Navbar() {
                       variant="outline"
                       size="md"
                       onClick={handleSignOut}
-                      disabled={signingOut}
+                      disabled={isSigningOut}
                       className="min-h-[44px] w-full"
                     >
                       <LogOut aria-hidden="true" className="h-4 w-4 shrink-0" />
-                      <span>{signingOut ? 'Signing out...' : 'Sign out'}</span>
+                      <span>{isSigningOut ? 'Signing out...' : 'Sign out'}</span>
                     </Button>
                   </div>
                 </div>
