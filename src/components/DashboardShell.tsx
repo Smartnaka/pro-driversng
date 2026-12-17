@@ -4,21 +4,19 @@ import {
   Bell,
   Car,
   CheckCheck,
-  ChevronDown,
   ChevronRight,
   Compass,
   LogOut,
   Menu,
   Plus,
-  Sparkles,
   Users,
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/api';
 import { formatDateTimeFull, type NotificationItem } from '../lib/format';
-import { getDashboardRoute, getRoleLabel, getSafeRedirect } from '../lib/routes';
-import { SafeImage } from './ui';
+import { getDashboardRoute, getSafeRedirect } from '../lib/routes';
+import { AccountMenu } from './AccountMenu';
 
 export interface DashboardNavItem {
   id: string;
@@ -56,14 +54,12 @@ export function DashboardShell({
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
-  const [profileOpen, setProfileOpen] = useState(false);
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [loadingNotifs, setLoadingNotifs] = useState(false);
 
   const notifRef = useRef<HTMLDivElement>(null);
-  const profileRef = useRef<HTMLDivElement>(null);
 
   const loadNotifications = useCallback(async () => {
     if (!user) return;
@@ -90,9 +86,6 @@ export function DashboardShell({
     function handleOutsideClick(e: MouseEvent) {
       if (notifRef.current && !notifRef.current.contains(e.target as Node)) {
         setNotifOpen(false);
-      }
-      if (profileRef.current && !profileRef.current.contains(e.target as Node)) {
-        setProfileOpen(false);
       }
     }
     document.addEventListener('mousedown', handleOutsideClick);
@@ -138,7 +131,6 @@ export function DashboardShell({
     try {
       await logout({
         onSignedOut: () => {
-          setProfileOpen(false);
           setMobileMenuOpen(false);
           navigate('/', { replace: true });
         },
@@ -149,13 +141,6 @@ export function DashboardShell({
   }
 
   const dashboardHome = user ? getDashboardRoute(user.role) : '/dashboard';
-
-  const initials = (user?.fullName || 'PD')
-    .split(' ')
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((p) => p[0]?.toUpperCase())
-    .join('');
 
   const renderNavList = (closeDrawer?: () => void) => (
     <div className="flex flex-1 flex-col justify-between overflow-y-auto px-3 py-4">
@@ -257,7 +242,7 @@ export function DashboardShell({
               <Plus className="h-4 w-4 shrink-0" />
               <span>New Booking</span>
             </Link>
-            {user && user.role !== 'ADMIN' ? (
+            {user && user.role !== 'ADMIN' && !user.onboardingCompleted ? (
               <Link
                 to="/onboarding"
                 onClick={() => closeDrawer?.()}
@@ -368,7 +353,6 @@ export function DashboardShell({
                 type="button"
                 onClick={() => {
                   setNotifOpen((prev) => !prev);
-                  setProfileOpen(false);
                   if (!notifOpen) loadNotifications();
                 }}
                 className="relative flex h-10 w-10 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-700 hover:bg-[#F5F6F8] cursor-pointer"
@@ -444,84 +428,13 @@ export function DashboardShell({
             </div>
 
             {/* Account Profile Dropdown */}
-            <div className="relative" ref={profileRef}>
-              <button
-                type="button"
-                onClick={() => {
-                  setProfileOpen((prev) => !prev);
-                  setNotifOpen(false);
-                }}
-                className="flex h-10 items-center gap-2 rounded-full border border-slate-200 bg-white pl-1.5 pr-3 text-left hover:bg-[#F5F6F8] cursor-pointer"
-                aria-label="Open account menu"
-              >
-                {user?.avatarUrl ? (
-                  <SafeImage
-                    src={user.avatarUrl}
-                    alt={user.fullName}
-                    fallbackType="driver"
-                    className="h-7 w-7 rounded-full object-cover object-top"
-                  />
-                ) : (
-                  <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[#111315] text-xs font-semibold text-white">
-                    {initials}
-                  </span>
-                )}
-                <span className="hidden max-w-[120px] truncate text-xs font-medium text-[#111315] md:inline">
-                  {user?.fullName}
-                </span>
-                <ChevronDown className="h-3.5 w-3.5 text-slate-500" />
-              </button>
-
-              {profileOpen ? (
-                <div className="absolute right-0 mt-2 w-60 rounded-2xl border border-slate-200 bg-white py-2 shadow-lg">
-                  <div className="border-b border-slate-100 px-4 py-2.5">
-                    <p className="truncate text-sm font-semibold text-[#111315]">
-                      {user?.fullName}
-                    </p>
-                    <p className="truncate text-xs text-slate-500">
-                      {getRoleLabel(user?.role ?? 'CUSTOMER')} · {user?.email}
-                    </p>
-                  </div>
-                  <div className="py-1">
-                    <Link
-                      to={dashboardHome}
-                      onClick={() => setProfileOpen(false)}
-                      className="block px-4 py-2 text-xs font-medium text-slate-700 hover:bg-[#F5F6F8]"
-                    >
-                      Dashboard Overview
-                    </Link>
-                    {user && user.role !== 'ADMIN' ? (
-                      <Link
-                        to="/onboarding"
-                        onClick={() => setProfileOpen(false)}
-                        className="flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-[#F5F6F8]"
-                      >
-                        <Sparkles className="h-3.5 w-3.5 text-emerald-700" />
-                        <span>Setup Checklist</span>
-                      </Link>
-                    ) : null}
-                    <Link
-                      to="/"
-                      onClick={() => setProfileOpen(false)}
-                      className="block px-4 py-2 text-xs font-medium text-slate-700 hover:bg-[#F5F6F8]"
-                    >
-                      Public Marketplace
-                    </Link>
-                  </div>
-                  <div className="border-t border-slate-100 pt-1">
-                    <button
-                      type="button"
-                      onClick={handleSignOut}
-                      disabled={isSigningOut}
-                      className="flex w-full items-center gap-2 px-4 py-2 text-left text-xs font-medium text-red-700 hover:bg-red-50 cursor-pointer disabled:pointer-events-none disabled:opacity-50"
-                    >
-                      <LogOut className="h-3.5 w-3.5" />
-                      <span>{isSigningOut ? 'Signing out...' : 'Sign Out'}</span>
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-            </div>
+            <AccountMenu
+              isWorkspace
+              hideNameOnMobile
+              onOpenChange={(open) => {
+                if (open) setNotifOpen(false);
+              }}
+            />
           </div>
         </header>
 

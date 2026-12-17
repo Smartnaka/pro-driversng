@@ -49,8 +49,18 @@ function normalizePathname(rawPath: string): string {
   return (trimmed || '/').toLowerCase();
 }
 
+export interface AccountMenuItem {
+  id: 'dashboard' | 'onboarding' | 'marketplace';
+  label: string;
+  to: string;
+}
+
 export function getDashboardRoute(role: UserRole): string {
   return DASHBOARD_ROUTES[role] ?? '/dashboard';
+}
+
+export function getDashboardLabel(role: UserRole): string {
+  return role === 'ADMIN' ? 'Admin Console' : 'Dashboard';
 }
 
 export function getRoleLabel(role: UserRole): string {
@@ -64,6 +74,62 @@ export function isAuthRoute(path: string): boolean {
 
 export function isOnboardingRoute(path: string): boolean {
   return matchesRoutePrefix(normalizePathname(path), '/onboarding');
+}
+
+export function isWorkspacePath(path: string): boolean {
+  const normalized = normalizePathname(path);
+  return (
+    matchesRoutePrefix(normalized, '/dashboard') ||
+    matchesRoutePrefix(normalized, '/admin') ||
+    matchesRoutePrefix(normalized, '/onboarding')
+  );
+}
+
+export function isDashboardPathActive(pathname: string, dashboardHref: string): boolean {
+  const normalizedPath = normalizePathname(pathname);
+  const normalizedTarget = normalizePathname(dashboardHref);
+  if (normalizedTarget === '/dashboard') {
+    return normalizedPath === '/dashboard';
+  }
+  return matchesRoutePrefix(normalizedPath, normalizedTarget);
+}
+
+export function getUserInitials(fullName: string): string {
+  const parts = fullName.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+export function getAccountMenuItems(
+  user: RouteAuthUser,
+  options: { isWorkspace: boolean },
+): AccountMenuItem[] {
+  const items: AccountMenuItem[] = [
+    {
+      id: 'dashboard',
+      label: getDashboardLabel(user.role),
+      to: getDashboardRoute(user.role),
+    },
+  ];
+
+  if (user.role !== 'ADMIN' && !user.onboardingCompleted) {
+    items.push({
+      id: 'onboarding',
+      label: 'Finish Setup',
+      to: '/onboarding',
+    });
+  }
+
+  if (options.isWorkspace) {
+    items.push({
+      id: 'marketplace',
+      label: 'Public Marketplace',
+      to: '/',
+    });
+  }
+
+  return items;
 }
 
 export function canRoleAccessPath(role: UserRole, path: string): boolean {
