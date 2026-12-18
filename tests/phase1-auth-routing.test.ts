@@ -356,9 +356,15 @@ test('Phase 1 server & client security contracts hold', () => {
   assert.doesNotMatch(
     dashboardShellSrc,
     /navigate\('\/login'\)/,
-    'DashboardShell sign-out should redirect to / rather than /login',
+    'DashboardShell must not redirect to /login on sign-out',
   );
-  assert.match(dashboardShellSrc, /navigate\('\/',\s*\{\s*replace:\s*true\s*\}\)/);
+  assert.doesNotMatch(
+    dashboardShellSrc,
+    /\blogout\s*\(/,
+    'DashboardShell should delegate sign-out exclusively to AccountMenu',
+  );
+  const accountMenuSrc = readRepoFile('src/components/AccountMenu.tsx');
+  assert.match(accountMenuSrc, /navigate\('\/',\s*\{\s*replace:\s*true\s*\}\)/);
 
   const loginSrc = readRepoFile('src/pages/LoginPage.tsx');
   assert.doesNotMatch(

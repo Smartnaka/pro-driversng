@@ -6,7 +6,6 @@ import {
   CheckCheck,
   ChevronRight,
   Compass,
-  LogOut,
   Menu,
   Plus,
   Users,
@@ -49,7 +48,7 @@ export function DashboardShell({
   primaryAction,
   children,
 }: DashboardShellProps) {
-  const { user, isSigningOut, logout } = useAuth();
+  const { user } = useAuth();
   const navigate = useNavigate();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -123,20 +122,6 @@ export function DashboardShell({
       setUnreadCount(0);
     } catch {
       // Ignore error
-    }
-  }
-
-  async function handleSignOut() {
-    if (isSigningOut) return;
-    try {
-      await logout({
-        onSignedOut: () => {
-          setMobileMenuOpen(false);
-          navigate('/', { replace: true });
-        },
-      });
-    } catch {
-      // AuthContext displays an error toast and preserves the current session on failure.
     }
   }
 
@@ -256,17 +241,6 @@ export function DashboardShell({
         </div>
       </div>
 
-      <div className="border-t border-slate-200 pt-3">
-        <button
-          type="button"
-          onClick={handleSignOut}
-          disabled={isSigningOut}
-          className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-600 hover:bg-red-50 hover:text-red-700 cursor-pointer disabled:pointer-events-none disabled:opacity-50"
-        >
-          <LogOut className="h-4 w-4 shrink-0" />
-          <span>{isSigningOut ? 'Signing out...' : 'Sign Out'}</span>
-        </button>
-      </div>
     </div>
   );
 

@@ -217,6 +217,9 @@ test('Navbar and DashboardShell share AccountMenu without duplicated account dro
   assert.doesNotMatch(navbarSrc, /function UserAvatar/);
   assert.doesNotMatch(navbarSrc, /function getInitials/);
   assert.doesNotMatch(navbarSrc, /accountMenuOpen/);
+  assert.doesNotMatch(navbarSrc, /\blogout\s*\(/);
+  assert.doesNotMatch(navbarSrc, /\bLogOut\b/);
+  assert.doesNotMatch(navbarSrc, /Sign [Oo]ut/);
 
   const shellSrc = readRepoFile('src/components/DashboardShell.tsx');
   assert.match(shellSrc, /import \{ AccountMenu \} from '\.\/AccountMenu';/);
@@ -226,6 +229,11 @@ test('Navbar and DashboardShell share AccountMenu without duplicated account dro
   assert.doesNotMatch(shellSrc, /profileRef/);
   assert.doesNotMatch(shellSrc, /Dashboard Overview/);
   assert.doesNotMatch(shellSrc, /Setup Checklist/);
+  assert.doesNotMatch(shellSrc, /\blogout\s*\(/);
+  assert.doesNotMatch(shellSrc, /\bisSigningOut\b/);
+  assert.doesNotMatch(shellSrc, /\bhandleSignOut\b/);
+  assert.doesNotMatch(shellSrc, /\bLogOut\b/);
+  assert.doesNotMatch(shellSrc, /Sign [Oo]ut/);
   assert.match(shellSrc, /!user\.onboardingCompleted/);
 
   // AuthContext logout remains protected against concurrent calls and errors
